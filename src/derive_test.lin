@@ -377,7 +377,7 @@ fun TestRunWithInputEmissionAndStaleFileCleanup(t: ^testing.Test) {
 	let rc1 = RunWithInput(outDir, validJson, diagPath)
 	t.Equal(rc1, 0)
 	t.Assert(fs.Exists(outDir + "/derive.gen.lin"), "derive.gen.lin must be written")
-	t.Assert(fs.ReadText(outDir + "/derive.gen.lin").Contains("Ping{ "), "generated Ping DebugString expected")
+	t.Assert((fs.ReadText(outDir + "/derive.gen.lin").Ok() ?? "").Contains("Ping{ "), "generated Ping DebugString expected")
 
 	// Re-running with no derive attributes must remove stale `derive.gen.lin`
 	let emptyJson = "{\"schemaVersion\":1,\"projectDir\":\"app\",\"modules\":[],\"structs\":[],\"enums\":[],\"functions\":[]}"
@@ -389,7 +389,7 @@ fun TestRunWithInputEmissionAndStaleFileCleanup(t: ^testing.Test) {
 	let errJson = "{\"schemaVersion\":1,\"projectDir\":\"app\",\"modules\":[],\"structs\":[],\"enums\":[{\"name\":\"Mode\",\"modAlias\":\"\",\"file\":\"src/mode.lin\",\"line\":5,\"vis\":\"pub\",\"attrs\":[{\"name\":\"Builder\",\"modAlias\":\"\",\"line\":4,\"args\":[]}],\"typeParams\":[],\"baseType\":\"\",\"variants\":[{\"name\":\"Fast\",\"payloadTypes\":[]}]}],\"functions\":[]}"
 	let rc3 = RunWithInput(outDir, errJson, diagPath)
 	t.Equal(rc3, 1)
-	let diagText = fs.ReadText(diagPath)
+	let diagText = fs.ReadText(diagPath).Ok() ?? ""
 	t.Assert(diagText.Contains("error|src/mode.lin|4|@Builder can only be applied to structs, not enum 'Mode'"), "expected formatted diagnostic: " + diagText)
 }
 
@@ -399,7 +399,7 @@ fun TestEndToEndGeneratedLinCodeCompilesAndExecutes(t: ^testing.Test) {
 	let projDir = tmp + "/consumer_app"
 	let srcDir = projDir + "/src"
 	let diagPath = tmp + "/e2e_diag.txt"
-	t.Assert(fs.EnsureDir(srcDir))
+	t.Assert(fs.EnsureDir(srcDir).Ok() != .None)
 
 	let snapshotJson = """
 		{
@@ -595,9 +595,9 @@ fun TestEndToEndGeneratedLinCodeCompilesAndExecutes(t: ^testing.Test) {
 			t.Assert(!r1.Equals(Role.Guest))
 		}
 		"""
-	t.Assert(fs.WriteText(projDir + "/lin.toml", tomlContent))
-	t.Assert(fs.WriteText(srcDir + "/models.lin", modelsContent))
-	t.Assert(fs.WriteText(srcDir + "/models_test.lin", consumerTestContent))
+	t.Assert(fs.WriteText(projDir + "/lin.toml", tomlContent).Ok() != .None)
+	t.Assert(fs.WriteText(srcDir + "/models.lin", modelsContent).Ok() != .None)
+	t.Assert(fs.WriteText(srcDir + "/models_test.lin", consumerTestContent).Ok() != .None)
 
 	let linBin = FindLocalLinBinary()
 	if linBin != "" {
@@ -611,7 +611,7 @@ fun TestEndToEndGeneratedLinCodeCompilesAndExecutes(t: ^testing.Test) {
 	let deriveDir = FindLocalDeriveDir()
 	if linBin != "" && deriveDir != "" && !tmp.StartsWith("/") && !tmp.Contains(":") {
 		let semProj = tmp + "/sem_gen_app"
-		t.Assert(fs.EnsureDir(semProj + "/src"))
+		t.Assert(fs.EnsureDir(semProj + "/src").Ok() != .None)
 		let upSb = StringBuilder.New()
 		var segCount = 0
 		for seg in semProj.Split("/") {
@@ -637,10 +637,10 @@ fun TestEndToEndGeneratedLinCodeCompilesAndExecutes(t: ^testing.Test) {
 			let semGenEntry = "import derive\n\npub fun Main() -> I64 {\n\tderive.RunCli()\n}\n"
 			let semMain = "import derive { Debug; DebugMask; Clone; Builder; BuilderDefault; DeriveEq }\n\n@Debug\n@Clone\n@DeriveEq\npub enum Status {\n\tActive\n\tCode(I64)\n}\n\n@Debug\n@Clone\n@Builder\n@DeriveEq\npub struct User {\n\tpub id: I64\n\t@BuilderDefault(\"\\\"alice\\\"\")\n\tpub name: String\n\t@DebugMask\n\tpub secret: String\n}\n"
 			let semTest = "@file:When(BuildTarget.IS_TEST)\n\nimport std.testing\n\n@Test\nfun TestSemPhasePipeline(t: ^testing.Test) {\n\tlet u = match UserBuilder.New().WithId(42).WithSecret(\"pw\").Build() {\n\t\t.Ok(v) => v\n\t\t.Err(e) => {\n\t\t\tt.Fail(e)\n\t\t\treturn\n\t\t}\n\t}\n\tt.Equal(u.DebugString(), \"User{ id: 42, name: \\\"alice\\\", secret: \\\"***\\\" }\")\n\tt.Equal(Status.Active.DebugString(), \"Status.Active\")\n\tt.Equal(Status.Code(200).DebugString(), \"Status.Code(200)\")\n\tlet u2 = u.Clone()\n\tt.Assert(u == u2 && u.Equals(u2))\n}\n"
-			t.Assert(fs.WriteText(semProj + "/lin.toml", semToml))
-			t.Assert(fs.WriteText(semProj + "/derive_gen.lin", semGenEntry))
-			t.Assert(fs.WriteText(semProj + "/src/user.lin", semMain))
-			t.Assert(fs.WriteText(semProj + "/src/user_test.lin", semTest))
+			t.Assert(fs.WriteText(semProj + "/lin.toml", semToml).Ok() != .None)
+			t.Assert(fs.WriteText(semProj + "/derive_gen.lin", semGenEntry).Ok() != .None)
+			t.Assert(fs.WriteText(semProj + "/src/user.lin", semMain).Ok() != .None)
+			t.Assert(fs.WriteText(semProj + "/src/user_test.lin", semTest).Ok() != .None)
 			let semRc = os.RunCmd("'" + linBin + "' test '" + semProj + "' --no-cache")
 			t.Equal(semRc, 0, "full [[generators]] phase=sem pipeline invoking derive.RunCli() must pass")
 		}
@@ -658,7 +658,7 @@ fun TestAllPrimitiveAndCompositeTypeDerivations(t: ^testing.Test) {
 		vis: "pub"
 		attrs: [MakeAttr("Debug", "", 1), MakeAttr("Clone", "", 1), MakeAttr("Builder", "", 1), MakeAttr("DeriveEq", "", 1)]
 		typeParams: []
-		fields: [MakeField("i8v", "I8", [], 3), MakeField("i16v", "I16", [], 4), MakeField("i32v", "I32", [], 5), MakeField("i64v", "I64", [], 6), MakeField("u8v", "U8", [], 7), MakeField("u16v", "U16", [], 8), MakeField("u32v", "U32", [], 9), MakeField("u64v", "U64", [], 10), MakeField("f32v", "F32", [], 11), MakeField("f64v", "F64", [], 12), MakeField("flag", "Bool", [], 13), MakeField("ch", "Char", [], 14), MakeField("pair", "AnonPos(I64,String)", [], 15), MakeField("outcome", "Result[I64,String]", [], 16), MakeField("fixed", "Array[I64,2]", [], 17), gen.FieldInfo{
+		fields: [MakeField("i8v", "I8", [], 3), MakeField("i16v", "I16", [], 4), MakeField("i32v", "I32", [], 5), MakeField("i64v", "I64", [], 6), MakeField("u8v", "U8", [], 7), MakeField("u16v", "U16", [], 8), MakeField("u32v", "U32", [], 9), MakeField("u64v", "U64", [], 10), MakeField("f32v", "F32", [], 11), MakeField("f64v", "F64", [], 12), MakeField("flag", "Bool", [], 13), MakeField("ch", "Char", [], 14), MakeField("pair", "AnonPos(I64,String)", [], 15), MakeField("outcome", "Result[I64,String]", [], 16), MakeField("fixedArr", "Array[I64,2]", [], 17), gen.FieldInfo{
 		name: "aliasedId"
 		line: 18
 		typ: "UserId"
@@ -682,10 +682,10 @@ fun TestAllPrimitiveAndCompositeTypeDerivations(t: ^testing.Test) {
 
 	let tmp = t.TempDir().Replace("\\", "/")
 	let proj = tmp + "/scalars_app"
-	t.Assert(fs.EnsureDir(proj + "/src"))
-	t.Assert(fs.WriteText(proj + "/lin.toml", "[package]\nname = \"scalars_app\"\nversion = \"0.1.0\"\nentry = \"src\"\n"))
-	t.Assert(fs.WriteText(proj + "/src/scalars.lin", "pub type UserId = I64\n\npub struct ScalarMatrix {\n\tpub i8v: I8\n\tpub i16v: I16\n\tpub i32v: I32\n\tpub i64v: I64\n\tpub u8v: U8\n\tpub u16v: U16\n\tpub u32v: U32\n\tpub u64v: U64\n\tpub f32v: F32\n\tpub f64v: F64\n\tpub flag: Bool\n\tpub ch: Char\n\tpub pair: struct(I64, String)\n\tpub outcome: Result[I64, String]\n\tpub fixed: Array[I64, 2]\n\tpub aliasedId: UserId\n}\n"))
-	t.Assert(fs.WriteText(proj + "/src/derive.gen.lin", code))
+	t.Assert(fs.EnsureDir(proj + "/src").Ok() != .None)
+	t.Assert(fs.WriteText(proj + "/lin.toml", "[package]\nname = \"scalars_app\"\nversion = \"0.1.0\"\nentry = \"src\"\n").Ok() != .None)
+	t.Assert(fs.WriteText(proj + "/src/scalars.lin", "pub type UserId = I64\n\npub struct ScalarMatrix {\n\tpub i8v: I8\n\tpub i16v: I16\n\tpub i32v: I32\n\tpub i64v: I64\n\tpub u8v: U8\n\tpub u16v: U16\n\tpub u32v: U32\n\tpub u64v: U64\n\tpub f32v: F32\n\tpub f64v: F64\n\tpub flag: Bool\n\tpub ch: Char\n\tpub pair: struct(I64, String)\n\tpub outcome: Result[I64, String]\n\tpub fixedArr: Array[I64, 2]\n\tpub aliasedId: UserId\n}\n").Ok() != .None)
+	t.Assert(fs.WriteText(proj + "/src/derive.gen.lin", code).Ok() != .None)
 
 	let linBin = FindLocalLinBinary()
 	if linBin != "" {
