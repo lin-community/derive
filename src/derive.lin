@@ -2,6 +2,13 @@
 
 import std.gen
 import std.strings
+import derive.type_parser
+
+// Named constants for codegen formatting and output filename.
+const HEX_LOWER: String = "0123456789abcdef"
+const ASCII_CTRL_LIMIT: U8 = 0x20
+const DEFAULT_DEBUG_MASK: String = "***"
+const GENERATED_FILE_NAME: String = "derive.gen.lin"
 
 /// Derives `pub fun DebugString(self) -> String` on a `struct` or `enum`.
 @Attribute(targets: [.Struct, .Enum])
@@ -90,6 +97,23 @@ def CodeWriter {
 		self.sb.AppendByte(b'\n')
 	}
 
+	/// Appends current indentation tabs followed by raw chunks and a trailing `\n` without intermediate string concatenation.
+	pub fun LineParts(var self, parts: List[String]) {
+		if parts.Len() == 0 {
+			self.sb.AppendByte(b'\n')
+			return
+		}
+		var i = 0
+		for i < self.indent {
+			self.sb.AppendByte(b'\t')
+			i += 1
+		}
+		for p in parts {
+			self.sb.Append(p)
+		}
+		self.sb.AppendByte(b'\n')
+	}
+
 	/// Appends raw text without indentation or trailing newline.
 
 	pub fun Raw(var self, text: String) {
@@ -151,12 +175,11 @@ pub fun QuoteLinString(s: String) -> String {
 			sb.Append("\\r")
 		} else if b == b'\t' {
 			sb.Append("\\t")
-		} else if b < 0x20 {
-			let hex = "0123456789abcdef"
+		} else if b < ASCII_CTRL_LIMIT {
 			let v = b as I64
 			sb.Append("\\u00")
-			sb.AppendByte(hex.ByteAt(v >> 4 & 15))
-			sb.AppendByte(hex.ByteAt(v & 15))
+			sb.AppendByte(HEX_LOWER.ByteAt(v >> 4 & 15))
+			sb.AppendByte(HEX_LOWER.ByteAt(v & 15))
 		} else {
 			sb.AppendByte(b)
 		}
@@ -164,272 +187,6 @@ pub fun QuoteLinString(s: String) -> String {
 	}
 	sb.AppendByte(b'"')
 	sb.Build()
-}
-
-// --- Type Expression Parser ---
-
-enum TypeSpec {
-	PrimInt(String)
-	PrimUint(String)
-	PrimFloat(String)
-	PrimBool
-	PrimChar
-	PrimString
-	PrimUnit
-	Optional(^TypeSpec)
-	ListType(^TypeSpec)
-	SliceType(^TypeSpec)
-	SetType(^TypeSpec)
-	ArrayType(^TypeSpec, String)
-	MapType(^TypeSpec, ^TypeSpec)
-	ResultType(^TypeSpec, ^TypeSpec)
-	TupleType(List[^TypeSpec])
-	Named(String)
-}
-
-fun SplitTopLevelArgs(s: String, sep: U8) -> List[String] {
-	let out: List[String] = []
-	var depthBracket = 0
-	var depthParen = 0
-	var depthBrace = 0
-	var start = 0
-	var i = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
-		if b == b'[' {
-			depthBracket += 1
-		} else if b == b']' {
-			if depthBracket > 0 {
-				depthBracket -= 1
-			}
-		} else if b == b'(' {
-			depthParen += 1
-		} else if b == b')' {
-			if depthParen > 0 {
-				depthParen -= 1
-			}
-		} else if b == b'{' {
-			depthBrace += 1
-		} else if b == b'}' {
-			if depthBrace > 0 {
-				depthBrace -= 1
-			}
-		} else if b == sep && depthBracket == 0 && depthParen == 0 && depthBrace == 0 {
-			out.Push(s.Slice(start, i).Trim())
-			start = i + 1
-		}
-		i += 1
-	}
-	let tail = s.Slice(start, s.Len()).Trim()
-	if tail.Len() > 0 || out.Len() > 0 {
-		out.Push(tail)
-	}
-	out
-}
-
-fun FindTopLevelBang(s: String) -> I64 {
-	var depthBracket = 0
-	var depthParen = 0
-	var depthBrace = 0
-	var i = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
-		if b == b'[' {
-			depthBracket += 1
-		} else if b == b']' {
-			if depthBracket > 0 {
-				depthBracket -= 1
-			}
-		} else if b == b'(' {
-			depthParen += 1
-		} else if b == b')' {
-			if depthParen > 0 {
-				depthParen -= 1
-			}
-		} else if b == b'{' {
-			depthBrace += 1
-		} else if b == b'}' {
-			if depthBrace > 0 {
-				depthBrace -= 1
-			}
-		} else if b == b'!' && depthBracket == 0 && depthParen == 0 && depthBrace == 0 {
-			return i
-		}
-		i += 1
-	}
-	-1
-}
-
-fun FindFirstOpenBracket(s: String) -> I64 {
-	var i = 0
-	for i < s.Len() {
-		if s.ByteAt(i) == b'[' { return i }
-		i += 1
-	}
-	-1
-}
-
-fun ParseTypeSpec(raw: String) -> ^TypeSpec {
-	let t = raw.Trim()
-	if t.Len() == 0 || t == "Unit" || t == "struct()" || t == "struct{}" {
-		return box TypeSpec.PrimUnit
-	}
-	if t == "Bool" { return box TypeSpec.PrimBool }
-	if t == "Char" { return box TypeSpec.PrimChar }
-	if t == "String" { return box TypeSpec.PrimString }
-	if t == "I8" || t == "I16" || t == "I32" || t == "I64" || t == "ISize" {
-		return box TypeSpec.PrimInt(t)
-	}
-	if t == "U8" || t == "U16" || t == "U32" || t == "U64" || t == "USize" {
-		return box TypeSpec.PrimUint(t)
-	}
-	if t == "F32" || t == "F64" { return box TypeSpec.PrimFloat(t) }
-
-	// Error union syntax `T ! E`
-	let bangIdx = FindTopLevelBang(t)
-	if bangIdx > 0 {
-		let okPart = t.Slice(0, bangIdx).Trim()
-		let errPart = t.Slice(bangIdx + 1, t.Len()).Trim()
-		return box TypeSpec.ResultType(ParseTypeSpec(okPart), ParseTypeSpec(errPart))
-	}
-
-	// Prefix optional `?T`
-	if t.ByteAt(0) == b'?' {
-		let inner = t.Slice(1, t.Len()).Trim()
-		return box TypeSpec.Optional(ParseTypeSpec(inner))
-	}
-
-	// Anonymous positional tuple `struct(A, B)` or snapshot `AnonPos(A,B)`
-	if (t.StartsWith("struct(") || t.StartsWith("AnonPos(")) && t.EndsWith(")") {
-		let prefixLen = if t.StartsWith("struct(") { 7 } else { 8 }
-		let body = t.Slice(prefixLen, t.Len() - 1).Trim()
-		if body.Len() == 0 { return box TypeSpec.PrimUnit }
-		let parts = SplitTopLevelArgs(body, b',')
-		let elems: List[^TypeSpec] = []
-		for p in parts {
-			elems.Push(ParseTypeSpec(p))
-		}
-		return box TypeSpec.TupleType(elems)
-	}
-
-	// Generic containers `Option[T]`, `List[T]`, `Slice[T]`, `Set[T]`, `Array[T, N]`, `Map[K, V]`, `Result[T, E]`
-	let brIdx = FindFirstOpenBracket(t)
-	if brIdx > 0 && t.EndsWith("]") {
-		let base = t.Slice(0, brIdx).Trim()
-		let innerStr = t.Slice(brIdx + 1, t.Len() - 1).Trim()
-		let args = SplitTopLevelArgs(innerStr, b',')
-		if base == "Option" && args.Len() == 1 {
-			return box TypeSpec.Optional(ParseTypeSpec(args[0]))
-		}
-		if base == "List" && args.Len() == 1 {
-			return box TypeSpec.ListType(ParseTypeSpec(args[0]))
-		}
-		if base == "Slice" && args.Len() == 1 {
-			return box TypeSpec.SliceType(ParseTypeSpec(args[0]))
-		}
-		if base == "Set" && args.Len() == 1 {
-			return box TypeSpec.SetType(ParseTypeSpec(args[0]))
-		}
-		if base == "Array" && args.Len() == 2 {
-			return box TypeSpec.ArrayType(ParseTypeSpec(args[0]), args[1].Trim())
-		}
-		if base == "Map" && args.Len() == 2 {
-			return box TypeSpec.MapType(ParseTypeSpec(args[0]), ParseTypeSpec(args[1]))
-		}
-		if base == "Result" && args.Len() == 2 {
-			return box TypeSpec.ResultType(ParseTypeSpec(args[0]), ParseTypeSpec(args[1]))
-		}
-		// Generic named type fallback (normalize comma spacing)
-		let sb = StringBuilder.New()
-		sb.Append(base)
-		sb.Append("[")
-		var ai = 0
-		for ai < args.Len() {
-			if ai > 0 {
-				sb.Append(", ")
-			}
-			sb.Append(TypeSpecToLin(ParseTypeSpec(args[ai])))
-			ai += 1
-		}
-		sb.Append("]")
-		return box TypeSpec.Named(sb.Build())
-	}
-
-	box TypeSpec.Named(t)
-}
-
-fun IsOptionalSpec(spec: ^TypeSpec) -> Bool {
-	match *spec {
-		.Optional(_) => true
-		_ => false
-	}
-}
-
-fun IsSortableKeySpec(spec: ^TypeSpec) -> Bool {
-	match *spec {
-		.PrimString => true
-		.PrimInt(_) => true
-		.PrimUint(_) => true
-		.PrimFloat(_) => true
-		.PrimChar => true
-		_ => false
-	}
-}
-
-fun TypeSpecToLin(spec: ^TypeSpec) -> String {
-	match *spec {
-		.PrimInt(n) => n
-		.PrimUint(n) => n
-		.PrimFloat(n) => n
-		.PrimBool => "Bool"
-		.PrimChar => "Char"
-		.PrimString => "String"
-		.PrimUnit => "Unit"
-		.Optional(inner) => {
-			let innerStr = TypeSpecToLin(inner)
-			// Avoid `??T` lexing as the `??` coalescing token
-			if IsOptionalSpec(inner) {
-				"Option[" + innerStr + "]"
-			} else {
-				"?" + innerStr
-			}
-		}
-		.ListType(inner) => "List[" + TypeSpecToLin(inner) + "]"
-		.SliceType(inner) => "Slice[" + TypeSpecToLin(inner) + "]"
-		.SetType(inner) => "Set[" + TypeSpecToLin(inner) + "]"
-		.ArrayType(inner, lenExpr) => "Array[" + TypeSpecToLin(inner) + ", " + lenExpr + "]"
-		.MapType(k, v) => "Map[" + TypeSpecToLin(k) + ", " + TypeSpecToLin(v) + "]"
-		.ResultType(ok, err) => "Result[" + TypeSpecToLin(ok) + ", " + TypeSpecToLin(err) + "]"
-		.TupleType(elems) => {
-			let sb = StringBuilder.New()
-			sb.Append("struct(")
-			var i = 0
-			for i < elems.Len() {
-				if i > 0 {
-					sb.Append(", ")
-				}
-				sb.Append(TypeSpecToLin(elems[i]))
-				i += 1
-			}
-			sb.Append(")")
-			sb.Build()
-		}
-		.Named(n) => n
-	}
-}
-
-fun EffectiveFieldLinType(fld: gen.FieldInfo) -> String {
-	let raw = if fld.typ.Trim().Len() > 0 { fld.typ } else { fld.resolvedType }
-	TypeSpecToLin(ParseTypeSpec(raw))
-}
-
-fun EffectiveFieldDispatchSpec(fld: gen.FieldInfo) -> ^TypeSpec {
-	let res = fld.resolvedType.Trim()
-	if res.Len() > 0 && !res.StartsWith("mod_") && !res.Contains("[mod_") && !res.Contains(",mod_") {
-		return ParseTypeSpec(res)
-	}
-	let raw = if fld.typ.Trim().Len() > 0 { fld.typ } else { res }
-	ParseTypeSpec(raw)
 }
 
 // --- Derive Codegen Engine ---
@@ -595,7 +352,7 @@ def DeriveEngine {
 
 	// --- @Debug Value Formatting ---
 
-	fun EmitDebugValue(var self, sbVar: String, expr: String, spec: ^TypeSpec) {
+	fun EmitDebugValue(var self, sbVar: String, expr: String, spec: ^type_parser.TypeSpec) {
 		match *spec {
 			.PrimInt(tn) => {
 				if tn == "I64" {
@@ -715,7 +472,7 @@ def DeriveEngine {
 				self.body.Line("} else {")
 				self.body.Indent()
 				self.body.Line(sbVar + ".Append(\"[\")")
-				if IsSortableKeySpec(kSpec) {
+				if type_parser.IsSortableKeySpec(kSpec) {
 					self.body.Line("var " + keysVar + " = " + mapVar + ".Keys()")
 					self.body.Line(keysVar + ".Sort()")
 				} else {
@@ -764,7 +521,7 @@ def DeriveEngine {
 		}
 	}
 
-	fun EmitDebugIndexedSeq(var self, sbVar: String, expr: String, inner: ^TypeSpec) {
+	fun EmitDebugIndexedSeq(var self, sbVar: String, expr: String, inner: ^type_parser.TypeSpec) {
 		let seqVar = self.NextTemp("seq")
 		let idxVar = self.NextTemp("idx")
 		let elVar = self.NextTemp("el")
@@ -811,11 +568,11 @@ def DeriveEngine {
 				let prefix = if vi == 0 { fld.name + ": " } else { ", " + fld.name + ": " }
 				if let .Some(maskAttr) = self.GetAttr(fld.attrs, "DebugMask") {
 					let rawMask = maskAttr.Arg("mask", 0)
-					let maskVal = if rawMask.Len() > 0 { rawMask } else { "***" }
-					self.body.Line("sb.Append(" + QuoteLinString(prefix + QuoteLinString(maskVal)) + ")")
+					let maskVal = if rawMask.Len() > 0 { rawMask } else { DEFAULT_DEBUG_MASK }
+					self.body.LineParts(["sb.Append(", QuoteLinString(prefix + QuoteLinString(maskVal)), ")"])
 				} else {
-					self.body.Line("sb.Append(" + QuoteLinString(prefix) + ")")
-					let spec = EffectiveFieldDispatchSpec(fld)
+					self.body.LineParts(["sb.Append(", QuoteLinString(prefix), ")"])
+					let spec = type_parser.EffectiveFieldDispatchSpec(fld)
 					self.EmitDebugValue("sb", "self." + fld.name, spec)
 				}
 				vi += 1
@@ -854,7 +611,7 @@ def DeriveEngine {
 						if pj > 0 {
 							self.body.Line("sb.Append(\", \")")
 						}
-						self.EmitDebugValue("sb", patVars[pj], ParseTypeSpec(vr.payloadTypes[pj]))
+						self.EmitDebugValue("sb", patVars[pj], type_parser.ParseTypeSpec(vr.payloadTypes[pj]))
 						pj += 1
 					}
 					self.body.Line("sb.Append(\")\")")
@@ -872,7 +629,7 @@ def DeriveEngine {
 
 	// --- @Clone Value Deep-Copying ---
 
-	fun EmitCloneExpr(var self, expr: String, dispatchSpec: ^TypeSpec, linTypeSpec: ^TypeSpec) -> String {
+	fun EmitCloneExpr(var self, expr: String, dispatchSpec: ^type_parser.TypeSpec, linTypeSpec: ^type_parser.TypeSpec) -> String {
 		match *dispatchSpec {
 			.PrimInt(_) => expr
 			.PrimUint(_) => expr
@@ -891,7 +648,7 @@ def DeriveEngine {
 				}
 				let outVar = self.NextTemp("cl_list")
 				let elVar = self.NextTemp("cl_el")
-				self.body.Line("let " + outVar + ": List[" + TypeSpecToLin(innerLin) + "] = []")
+				self.body.Line("let " + outVar + ": List[" + type_parser.TypeSpecToLin(innerLin) + "] = []")
 				self.body.Line("for " + elVar + " in " + expr + " {")
 				self.body.Indent()
 				let clonedEl = self.EmitCloneExpr(elVar, innerDisp, innerLin)
@@ -912,7 +669,7 @@ def DeriveEngine {
 				let outVar = self.NextTemp("cl_map")
 				let kVar = self.NextTemp("cl_k")
 				let vVar = self.NextTemp("cl_v")
-				self.body.Line("let " + outVar + ": Map[" + TypeSpecToLin(kLin) + ", " + TypeSpecToLin(vLin) + "] = [:]")
+				self.body.Line("let " + outVar + ": Map[" + type_parser.TypeSpecToLin(kLin) + ", " + type_parser.TypeSpecToLin(vLin) + "] = [:]")
 				self.body.Line("for " + kVar + ", " + vVar + " in " + expr + " {")
 				self.body.Indent()
 				let clonedK = self.EmitCloneExpr(kVar, kDisp, kLin)
@@ -929,7 +686,7 @@ def DeriveEngine {
 				}
 				let outVar = self.NextTemp("cl_opt")
 				let someVar = self.NextTemp("cl_some")
-				let optLinStr = TypeSpecToLin(box TypeSpec.Optional(innerLin))
+				let optLinStr = type_parser.TypeSpecToLin(box type_parser.TypeSpec.Optional(innerLin))
 				self.body.Line("let " + outVar + ": " + optLinStr + " = match " + expr + " {")
 				self.body.Indent()
 				self.body.Line(".Some(" + someVar + ") => {")
@@ -955,7 +712,7 @@ def DeriveEngine {
 				let outVar = self.NextTemp("cl_res")
 				let okVar = self.NextTemp("cl_ok")
 				let errVar = self.NextTemp("cl_err")
-				let resLinStr = TypeSpecToLin(box TypeSpec.ResultType(okLin, errLin))
+				let resLinStr = type_parser.TypeSpecToLin(box type_parser.TypeSpec.ResultType(okLin, errLin))
 				self.body.Line("let " + outVar + ": " + resLinStr + " = match " + expr + " {")
 				self.body.Indent()
 				self.body.Line(".Ok(" + okVar + ") => {")
@@ -983,7 +740,7 @@ def DeriveEngine {
 				let outVar = self.NextTemp("cl_arr")
 				let idxVar = self.NextTemp("cl_ai")
 				let elVar = self.NextTemp("cl_ael")
-				let arrLinStr = "Array[" + TypeSpecToLin(innerLin) + ", " + lenExpr + "]"
+				let arrLinStr = "Array[" + type_parser.TypeSpecToLin(innerLin) + ", " + lenExpr + "]"
 				self.body.Line("let " + srcVar + " = " + expr)
 				self.body.Line("var " + outVar + " = " + arrLinStr + ".Zero()")
 				self.body.Line("var " + idxVar + " = 0")
@@ -1036,9 +793,9 @@ def DeriveEngine {
 		} else {
 			let fieldExprs: List[String] = []
 			for fld in st.fields {
-				let dispSpec = EffectiveFieldDispatchSpec(fld)
+				let dispSpec = type_parser.EffectiveFieldDispatchSpec(fld)
 				let rawType = if fld.typ.Trim().Len() > 0 { fld.typ } else { fld.resolvedType }
-				let linSpec = ParseTypeSpec(rawType)
+				let linSpec = type_parser.ParseTypeSpec(rawType)
 				fieldExprs.Push(self.EmitCloneExpr("self." + fld.name, dispSpec, linSpec))
 			}
 			self.body.Line(st.name + "{")
@@ -1078,7 +835,7 @@ def DeriveEngine {
 					let clonedArgs: List[String] = []
 					var pj = 0
 					for pj < vr.payloadTypes.Len() {
-						let pSpec = ParseTypeSpec(vr.payloadTypes[pj])
+						let pSpec = type_parser.ParseTypeSpec(vr.payloadTypes[pj])
 						clonedArgs.Push(self.EmitCloneExpr(patVars[pj], pSpec, pSpec))
 						pj += 1
 					}
@@ -1096,7 +853,7 @@ def DeriveEngine {
 
 	// --- @DeriveEq / @Equals Deep Structural Equality ---
 
-	fun EmitNotEqualReturn(var self, lhs: String, rhs: String, spec: ^TypeSpec) {
+	fun EmitNotEqualReturn(var self, lhs: String, rhs: String, spec: ^type_parser.TypeSpec) {
 		match *spec {
 			.PrimInt(_) => self.EmitSimpleNeqCheck(lhs, rhs)
 			.PrimUint(_) => self.EmitSimpleNeqCheck(lhs, rhs)
@@ -1249,7 +1006,7 @@ def DeriveEngine {
 		self.body.Line("}")
 	}
 
-	fun EmitIndexedSeqNotEqualReturn(var self, lhs: String, rhs: String, inner: ^TypeSpec) {
+	fun EmitIndexedSeqNotEqualReturn(var self, lhs: String, rhs: String, inner: ^type_parser.TypeSpec) {
 		let sa = self.NextTemp("eq_sa")
 		let sb = self.NextTemp("eq_sb")
 		let idx = self.NextTemp("eq_si")
@@ -1287,7 +1044,7 @@ def DeriveEngine {
 			self.body.Line("true")
 		} else {
 			for fld in st.fields {
-				let spec = EffectiveFieldDispatchSpec(fld)
+				let spec = type_parser.EffectiveFieldDispatchSpec(fld)
 				self.EmitNotEqualReturn("self." + fld.name, "other." + fld.name, spec)
 			}
 			self.body.Line("true")
@@ -1331,7 +1088,7 @@ def DeriveEngine {
 					self.body.Indent()
 					var pj = 0
 					for pj < vr.payloadTypes.Len() {
-						self.EmitNotEqualReturn(aVars[pj], bVars[pj], ParseTypeSpec(vr.payloadTypes[pj]))
+						self.EmitNotEqualReturn(aVars[pj], bVars[pj], type_parser.ParseTypeSpec(vr.payloadTypes[pj]))
 						pj += 1
 					}
 					self.body.Line("true")
@@ -1376,7 +1133,7 @@ def DeriveEngine {
 			self.body.Line("pub struct " + builderName + " {")
 			self.body.Indent()
 			for fld in st.fields {
-				let linT = EffectiveFieldLinType(fld)
+				let linT = type_parser.EffectiveFieldLinType(fld)
 				self.body.Line("__" + fld.name + ": Option[" + linT + "] = .None")
 			}
 			self.body.Dedent()
@@ -1397,7 +1154,7 @@ def DeriveEngine {
 		// Set<PascalField> & With<PascalField>
 		for fld in st.fields {
 			let pascal = ToPascalCase(fld.name)
-			let linT = EffectiveFieldLinType(fld)
+			let linT = type_parser.EffectiveFieldLinType(fld)
 			let slot = "__" + fld.name
 
 			self.body.Blank()
@@ -1426,8 +1183,8 @@ def DeriveEngine {
 		} else {
 			let valVars: List[String] = []
 			for fld in st.fields {
-				let linT = EffectiveFieldLinType(fld)
-				let dispSpec = EffectiveFieldDispatchSpec(fld)
+				let linT = type_parser.EffectiveFieldLinType(fld)
+				let dispSpec = type_parser.EffectiveFieldDispatchSpec(fld)
 				let slot = "__" + fld.name
 				let valVar = self.NextTemp("bld_" + fld.name)
 				valVars.Push(valVar)
@@ -1438,7 +1195,7 @@ def DeriveEngine {
 				if let .Some(defAttr) = self.GetAttr(fld.attrs, "BuilderDefault") {
 					let defExpr = defAttr.Arg("expr", 0).Trim()
 					self.body.Line(".None => " + defExpr)
-				} else if IsOptionalSpec(dispSpec) {
+				} else if type_parser.IsOptionalSpec(dispSpec) {
 					self.body.Line(".None => .None")
 				} else {
 					let errMsg = QuoteLinString(builderName + ".Build: missing required field '" + fld.name + "'")
@@ -1467,14 +1224,82 @@ def DeriveEngine {
 
 	// --- Top-Level Validation & Dispatch ---
 
+	fun UnknownArgName(self, a: gen.AttrInfo, allowedName: String) -> String {
+		for arg in a.args {
+			if arg.name != "" && arg.name != allowedName { return arg.name }
+		}
+		""
+	}
+
+	fun ValidateAttrArgs(var self, a: gen.AttrInfo, file: String, fallbackLine: I64, targetLabel: String) -> Bool {
+		let ln = if a.line > 0 { a.line } else { fallbackLine }
+		var bad = false
+		if a.name == "DebugMask" {
+			let unknownArg = self.UnknownArgName(a, "mask")
+			if unknownArg.Len() > 0 {
+				self.AddError(file, ln, "unknown argument '" + unknownArg + "' on @DebugMask for " + targetLabel)
+				bad = true
+			}
+		} else if a.name == "BuilderDefault" {
+			let unknownArg = self.UnknownArgName(a, "expr")
+			if unknownArg.Len() > 0 {
+				self.AddError(file, ln, "unknown argument '" + unknownArg + "' on @BuilderDefault for " + targetLabel)
+				bad = true
+			}
+		} else if IsKnownDeriveAttr(a.name) && a.args.Len() > 0 {
+			self.AddError(file, ln, "@" + a.name + " on " + targetLabel + " does not accept arguments")
+			bad = true
+		}
+		bad
+	}
+
+	fun ValidateUnknownOrMisplacedAttrs(var self, attrs: List[gen.AttrInfo], file: String, fallbackLine: I64, targetKind: String, targetLabel: String) -> Bool {
+		var hasErr = false
+		for a in attrs {
+			let ln = if a.line > 0 { a.line } else { fallbackLine }
+			let isScopedToDerive = a.modAlias != "" && self.deriveAliases.Has(a.modAlias)
+			if isScopedToDerive && !IsKnownDeriveAttr(a.name) {
+				self.AddError(file, ln, "unknown derive attribute '@" + a.modAlias + "." + a.name + "' on " + targetLabel)
+				hasErr = true
+				continue
+			}
+			if a.modAlias != "" && !self.deriveAliases.Has(a.modAlias) { continue }
+			if !IsKnownDeriveAttr(a.name) { continue }
+
+			if targetKind == "struct" && IsFieldDeriveAttr(a.name) {
+				self.AddError(file, ln, "@" + a.name + " can only be applied to struct fields, not " + targetLabel)
+				hasErr = true
+			} else if targetKind == "enum" && IsFieldDeriveAttr(a.name) {
+				self.AddError(file, ln, "@" + a.name + " can only be applied to struct fields, not " + targetLabel)
+				hasErr = true
+			} else if targetKind == "field" && IsTypeDeriveAttr(a.name) {
+				self.AddError(file, ln, "@" + a.name + " cannot be applied to " + targetLabel)
+				hasErr = true
+			} else if targetKind == "func" {
+				self.AddError(file, ln, "@" + a.name + " cannot be applied to " + targetLabel)
+				hasErr = true
+			} else if self.ValidateAttrArgs(a, file, fallbackLine, targetLabel) {
+				hasErr = true
+			}
+		}
+		hasErr
+	}
+
 	fun ValidateAndEmitStruct(var self, st: gen.StructInfo) {
+		var hasErr = self.ValidateUnknownOrMisplacedAttrs(st.attrs, st.file, st.line, "struct", "struct '" + st.name + "'")
+		for fld in st.fields {
+			let fldLine = if fld.line > 0 { fld.line } else { st.line }
+			if self.ValidateUnknownOrMisplacedAttrs(fld.attrs, st.file, fldLine, "field", "field '" + st.name + "." + fld.name + "'") {
+				hasErr = true
+			}
+		}
+
 		let wantDebug = self.HasAttr(st.attrs, "Debug")
 		let wantClone = self.HasAttr(st.attrs, "Clone")
 		let wantBuilder = self.HasAttr(st.attrs, "Builder")
 		let wantEq = self.HasEqAttr(st.attrs)
 		if !wantDebug && !wantClone && !wantBuilder && !wantEq { return }
 
-		var hasErr = false
 		if st.typeParams.Len() > 0 {
 			let errLine = if wantBuilder {
 				self.AttrLine(st.attrs, "Builder", st.line)
@@ -1511,7 +1336,7 @@ def DeriveEngine {
 				seenPascal.Add(pascal)
 
 				if let .Some(defAttr) = self.GetAttr(fld.attrs, "BuilderDefault") {
-					if defAttr.Arg("expr", 0).Trim().Len() == 0 {
+					if defAttr.Arg("expr", 0).Trim().Len() == 0 && self.UnknownArgName(defAttr, "expr").Len() == 0 {
 						let aln = if defAttr.line > 0 { defAttr.line } else { fldLine }
 						self.AddError(st.file, aln, "@BuilderDefault on field '" + st.name + "." + fld.name + "' requires a non-empty Lin expression")
 						hasErr = true
@@ -1527,7 +1352,7 @@ def DeriveEngine {
 			if self.body.Len() > 0 {
 				self.body.Blank()
 			}
-			self.body.Line("def " + st.name + " {")
+			self.body.LineParts(["def ", st.name, " {"])
 			self.body.Indent()
 			var methodCount = 0
 
@@ -1554,9 +1379,9 @@ def DeriveEngine {
 					self.body.Blank()
 				}
 				let builderName = st.name + "Builder"
-				self.body.Line("pub fun Builder() -> " + builderName + " {")
+				self.body.LineParts(["pub fun Builder() -> ", builderName, " {"])
 				self.body.Indent()
-				self.body.Line(builderName + ".New()")
+				self.body.LineParts([builderName, ".New()"])
 				self.body.Dedent()
 				self.body.Line("}")
 			}
@@ -1574,15 +1399,18 @@ def DeriveEngine {
 	}
 
 	fun ValidateAndEmitEnum(var self, en: gen.EnumInfo) {
+		var hasErr = self.ValidateUnknownOrMisplacedAttrs(en.attrs, en.file, en.line, "enum", "enum '" + en.name + "'")
 		if self.HasAttr(en.attrs, "Builder") {
 			let ln = self.AttrLine(en.attrs, "Builder", en.line)
 			self.AddError(en.file, ln, "@Builder can only be applied to structs, not enum '" + en.name + "'")
+			hasErr = true
 		}
 
 		let wantDebug = self.HasAttr(en.attrs, "Debug")
 		let wantClone = self.HasAttr(en.attrs, "Clone")
 		let wantEq = self.HasEqAttr(en.attrs)
 		if !wantDebug && !wantClone && !wantEq { return }
+		if hasErr { return }
 
 		if en.typeParams.Len() > 0 {
 			let errLine = if wantDebug {
@@ -1599,7 +1427,7 @@ def DeriveEngine {
 		if self.body.Len() > 0 {
 			self.body.Blank()
 		}
-		self.body.Line("def " + en.name + " {")
+		self.body.LineParts(["def ", en.name, " {"])
 		self.body.Indent()
 		var methodCount = 0
 
@@ -1630,16 +1458,10 @@ def DeriveEngine {
 	}
 
 	fun ValidateFunctions(var self, funcs: List[gen.FuncInfo]) {
-		let deriveNames = ["Debug", "DebugSkip", "DebugMask", "Clone", "Builder", "BuilderDefault", "DeriveEq", "Equals"]
 		for fn in funcs {
 			if fn.modAlias != "" { continue }
-			for attrName in deriveNames {
-				if self.HasAttr(fn.attrs, attrName) {
-					let ln = self.AttrLine(fn.attrs, attrName, fn.line)
-					let targetLabel = if fn.owner != "" { "method '" + fn.owner + "." + fn.name + "'" } else { "function '" + fn.name + "'" }
-					self.AddError(fn.file, ln, "@" + attrName + " cannot be applied to " + targetLabel)
-				}
-			}
+			let targetLabel = if fn.owner != "" { "method '" + fn.owner + "." + fn.name + "'" } else { "function '" + fn.name + "'" }
+			_ = self.ValidateUnknownOrMisplacedAttrs(fn.attrs, fn.file, fn.line, "func", targetLabel)
 		}
 	}
 
@@ -1664,6 +1486,24 @@ def DeriveEngine {
 		out.Raw(bodyCode)
 		out.Build()
 	}
+}
+
+fun IsTypeDeriveAttr(name: String) -> Bool {
+	match name {
+		"Debug" | "Clone" | "Builder" | "DeriveEq" | "Equals" | "Eq" => true
+		_ => false
+	}
+}
+
+fun IsFieldDeriveAttr(name: String) -> Bool {
+	match name {
+		"DebugSkip" | "DebugMask" | "BuilderDefault" => true
+		_ => false
+	}
+}
+
+fun IsKnownDeriveAttr(name: String) -> Bool {
+	IsTypeDeriveAttr(name) || IsFieldDeriveAttr(name)
 }
 
 fun AttrListHas(attrs: List[gen.AttrInfo], name: String, aliases: Set[String]) -> Bool {
@@ -1811,7 +1651,7 @@ pub fun GenerateOutput(snap: gen.Snapshot) -> gen.GenOutput {
 		}
 	}
 	if !hasError && res.0.Len() > 0 {
-		out.AddFile("derive.gen.lin", res.0)
+		out.AddFile(GENERATED_FILE_NAME, res.0)
 	}
 	out
 }

@@ -1,0 +1,291 @@
+//! Type expression parser and Lin type printer for `derive`.
+
+import std.gen
+import std.strings
+
+pub enum TypeSpec {
+	PrimInt(String)
+	PrimUint(String)
+	PrimFloat(String)
+	PrimBool
+	PrimChar
+	PrimString
+	PrimUnit
+	Optional(^TypeSpec)
+	ListType(^TypeSpec)
+	SliceType(^TypeSpec)
+	SetType(^TypeSpec)
+	ArrayType(^TypeSpec, String)
+	MapType(^TypeSpec, ^TypeSpec)
+	ResultType(^TypeSpec, ^TypeSpec)
+	TupleType(List[^TypeSpec])
+	Named(String)
+}
+
+fun UpdateDelimiterDepth(b: U8, var dBrk: I64, var dPar: I64, var dCur: I64) {
+	if b == b'[' {
+		dBrk += 1
+	} else if b == b']' {
+		if dBrk > 0 {
+			dBrk -= 1
+		}
+	} else if b == b'(' {
+		dPar += 1
+	} else if b == b')' {
+		if dPar > 0 {
+			dPar -= 1
+		}
+	} else if b == b'{' {
+		dCur += 1
+	} else if b == b'}' {
+		if dCur > 0 {
+			dCur -= 1
+		}
+	}
+}
+
+pub fun SplitTopLevelArgs(s: String, sep: U8) -> List[String] {
+	let out: List[String] = []
+	var depthBracket = 0
+	var depthParen = 0
+	var depthBrace = 0
+	var start = 0
+	var i = 0
+	let n = s.Len()
+	for i < n {
+		let b = s.ByteAt(i)
+		if b == sep && depthBracket == 0 && depthParen == 0 && depthBrace == 0 {
+			out.Push(s.Slice(start, i).Trim())
+			start = i + 1
+		} else {
+			UpdateDelimiterDepth(b, var depthBracket, var depthParen, var depthBrace)
+		}
+		i += 1
+	}
+	let tail = s.Slice(start, n).Trim()
+	if tail.Len() > 0 || out.Len() > 0 {
+		out.Push(tail)
+	}
+	out
+}
+
+pub fun FindTopLevelBang(s: String) -> I64 {
+	var depthBracket = 0
+	var depthParen = 0
+	var depthBrace = 0
+	var i = 0
+	let n = s.Len()
+	for i < n {
+		let b = s.ByteAt(i)
+		if b == b'!' && depthBracket == 0 && depthParen == 0 && depthBrace == 0 {
+			return i
+		}
+		UpdateDelimiterDepth(b, var depthBracket, var depthParen, var depthBrace)
+		i += 1
+	}
+	-1
+}
+
+pub fun FindFirstOpenBracket(s: String) -> I64 {
+	var i = 0
+	let n = s.Len()
+	for i < n {
+		if s.ByteAt(i) == b'[' { return i }
+		i += 1
+	}
+	-1
+}
+
+pub fun ParseTypeSpec(raw: String) -> ^TypeSpec {
+	let t = raw.Trim()
+	if t.Len() == 0 || t == "Unit" || t == "struct()" || t == "struct{}" {
+		return box TypeSpec.PrimUnit
+	}
+	match t {
+		"Bool" => return box TypeSpec.PrimBool
+		"Char" => return box TypeSpec.PrimChar
+		"String" => return box TypeSpec.PrimString
+		"I8" | "I16" | "I32" | "I64" | "ISize" => return box TypeSpec.PrimInt(t)
+		"U8" | "U16" | "U32" | "U64" | "USize" => return box TypeSpec.PrimUint(t)
+		"F32" | "F64" => return box TypeSpec.PrimFloat(t)
+		_ => {}
+	}
+
+	// Error union syntax `T ! E`
+	let bangIdx = FindTopLevelBang(t)
+	if bangIdx > 0 {
+		let okPart = t.Slice(0, bangIdx).Trim()
+		let errPart = t.Slice(bangIdx + 1, t.Len()).Trim()
+		return box TypeSpec.ResultType(ParseTypeSpec(okPart), ParseTypeSpec(errPart))
+	}
+
+	// Prefix optional `?T`
+	if t.ByteAt(0) == b'?' {
+		let inner = t.Slice(1, t.Len()).Trim()
+		return box TypeSpec.Optional(ParseTypeSpec(inner))
+	}
+
+	// Anonymous positional tuple `struct(A, B)` or snapshot `AnonPos(A,B)`
+	if (t.StartsWith("struct(") || t.StartsWith("AnonPos(")) && t.EndsWith(")") {
+		let prefixLen = if t.StartsWith("struct(") { 7 } else { 8 }
+		let body = t.Slice(prefixLen, t.Len() - 1).Trim()
+		if body.Len() == 0 { return box TypeSpec.PrimUnit }
+		let parts = SplitTopLevelArgs(body, b',')
+		let elems: List[^TypeSpec] = []
+		for p in parts {
+			elems.Push(ParseTypeSpec(p))
+		}
+		return box TypeSpec.TupleType(elems)
+	}
+
+	// Generic containers `Option[T]`, `List[T]`, `Slice[T]`, `Set[T]`, `Array[T, N]`, `Map[K, V]`, `Result[T, E]`
+	let brIdx = FindFirstOpenBracket(t)
+	if brIdx > 0 && t.EndsWith("]") {
+		let base = t.Slice(0, brIdx).Trim()
+		let innerStr = t.Slice(brIdx + 1, t.Len() - 1).Trim()
+		let args = SplitTopLevelArgs(innerStr, b',')
+		if base == "Option" && args.Len() == 1 {
+			return box TypeSpec.Optional(ParseTypeSpec(args[0]))
+		}
+		if base == "List" && args.Len() == 1 {
+			return box TypeSpec.ListType(ParseTypeSpec(args[0]))
+		}
+		if base == "Slice" && args.Len() == 1 {
+			return box TypeSpec.SliceType(ParseTypeSpec(args[0]))
+		}
+		if base == "Set" && args.Len() == 1 {
+			return box TypeSpec.SetType(ParseTypeSpec(args[0]))
+		}
+		if base == "Array" && args.Len() == 2 {
+			return box TypeSpec.ArrayType(ParseTypeSpec(args[0]), args[1].Trim())
+		}
+		if base == "Map" && args.Len() == 2 {
+			return box TypeSpec.MapType(ParseTypeSpec(args[0]), ParseTypeSpec(args[1]))
+		}
+		if base == "Result" && args.Len() == 2 {
+			return box TypeSpec.ResultType(ParseTypeSpec(args[0]), ParseTypeSpec(args[1]))
+		}
+		// Generic named type fallback (normalize comma spacing)
+		let sb = StringBuilder.New()
+		sb.Append(base)
+		sb.AppendByte(b'[')
+		var ai = 0
+		for ai < args.Len() {
+			if ai > 0 {
+				sb.Append(", ")
+			}
+			AppendTypeSpecLin(sb, ParseTypeSpec(args[ai]))
+			ai += 1
+		}
+		sb.AppendByte(b']')
+		return box TypeSpec.Named(sb.Build())
+	}
+
+	box TypeSpec.Named(t)
+}
+
+pub fun IsOptionalSpec(spec: ^TypeSpec) -> Bool {
+	match *spec {
+		.Optional(_) => true
+		_ => false
+	}
+}
+
+pub fun IsSortableKeySpec(spec: ^TypeSpec) -> Bool {
+	match *spec {
+		.PrimString | .PrimInt(_) | .PrimUint(_) | .PrimFloat(_) | .PrimChar => true
+		_ => false
+	}
+}
+
+fun AppendTypeSpecLin(sb: StringBuilder, spec: ^TypeSpec) {
+	match *spec {
+		.PrimInt(n) => sb.Append(n)
+		.PrimUint(n) => sb.Append(n)
+		.PrimFloat(n) => sb.Append(n)
+		.PrimBool => sb.Append("Bool")
+		.PrimChar => sb.Append("Char")
+		.PrimString => sb.Append("String")
+		.PrimUnit => sb.Append("Unit")
+		.Optional(inner) => {
+			// Avoid `??T` lexing as the `??` coalescing token
+			if IsOptionalSpec(inner) {
+				sb.Append("Option[")
+				AppendTypeSpecLin(sb, inner)
+				sb.AppendByte(b']')
+			} else {
+				sb.AppendByte(b'?')
+				AppendTypeSpecLin(sb, inner)
+			}
+		}
+		.ListType(inner) => {
+			sb.Append("List[")
+			AppendTypeSpecLin(sb, inner)
+			sb.AppendByte(b']')
+		}
+		.SliceType(inner) => {
+			sb.Append("Slice[")
+			AppendTypeSpecLin(sb, inner)
+			sb.AppendByte(b']')
+		}
+		.SetType(inner) => {
+			sb.Append("Set[")
+			AppendTypeSpecLin(sb, inner)
+			sb.AppendByte(b']')
+		}
+		.ArrayType(inner, lenExpr) => {
+			sb.Append("Array[")
+			AppendTypeSpecLin(sb, inner)
+			sb.Append(", ")
+			sb.Append(lenExpr)
+			sb.AppendByte(b']')
+		}
+		.MapType(k, v) => {
+			sb.Append("Map[")
+			AppendTypeSpecLin(sb, k)
+			sb.Append(", ")
+			AppendTypeSpecLin(sb, v)
+			sb.AppendByte(b']')
+		}
+		.ResultType(ok, err) => {
+			sb.Append("Result[")
+			AppendTypeSpecLin(sb, ok)
+			sb.Append(", ")
+			AppendTypeSpecLin(sb, err)
+			sb.AppendByte(b']')
+		}
+		.TupleType(elems) => {
+			sb.Append("struct(")
+			var i = 0
+			for i < elems.Len() {
+				if i > 0 {
+					sb.Append(", ")
+				}
+				AppendTypeSpecLin(sb, elems[i])
+				i += 1
+			}
+			sb.AppendByte(b')')
+		}
+		.Named(n) => sb.Append(n)
+	}
+}
+
+pub fun TypeSpecToLin(spec: ^TypeSpec) -> String {
+	let sb = StringBuilder.New()
+	AppendTypeSpecLin(sb, spec)
+	sb.Build()
+}
+
+pub fun EffectiveFieldLinType(fld: gen.FieldInfo) -> String {
+	let raw = if fld.typ.Trim().Len() > 0 { fld.typ } else { fld.resolvedType }
+	TypeSpecToLin(ParseTypeSpec(raw))
+}
+
+pub fun EffectiveFieldDispatchSpec(fld: gen.FieldInfo) -> ^TypeSpec {
+	let res = fld.resolvedType.Trim()
+	if res.Len() > 0 && !res.StartsWith("mod_") && !res.Contains("[mod_") && !res.Contains(",mod_") {
+		return ParseTypeSpec(res)
+	}
+	let raw = if fld.typ.Trim().Len() > 0 { fld.typ } else { res }
+	ParseTypeSpec(raw)
+}
