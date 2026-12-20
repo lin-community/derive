@@ -693,3 +693,146 @@ fun TestAllPrimitiveAndCompositeTypeDerivations(t: ^testing.Test) {
 		t.Equal(rc, 0, "ScalarMatrix generated code must pass lin check")
 	}
 }
+
+@Test
+fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
+	var snap = EmptySnapshot()
+	snap.modules.Push(gen.ModuleInfo{
+		file: "src/model.lin"
+		modAlias: ""
+		pkgName: "demo"
+		imports: [gen.ImportInfo{ path: "lin-community/derive"; alias: "drv"; items: [] }]
+	})
+
+	// 1. Unknown attribute scoped to derive alias
+	snap.structs.Push(gen.StructInfo{
+		name: "UnknownAttrStruct"
+		modAlias: ""
+		file: "src/model.lin"
+		line: 6
+		vis: "pub"
+		attrs: [MakeAttr("Bogus", "drv", 5)]
+		typeParams: []
+		fields: [MakeField("x", "I64", [], 7)]
+	})
+	// 2. Type derive attribute applied to a field
+	snap.structs.Push(gen.StructInfo{
+		name: "MisplacedFieldAttr"
+		modAlias: ""
+		file: "src/model.lin"
+		line: 11
+		vis: "pub"
+		attrs: [MakeAttr("Debug", "", 10)]
+		typeParams: []
+		fields: [MakeField("x", "I64", [MakeAttr("Clone", "", 13)], 14)]
+	})
+	// 3. Field-only attribute applied directly to a struct
+	snap.structs.Push(gen.StructInfo{
+		name: "MisplacedStructAttr"
+		modAlias: ""
+		file: "src/model.lin"
+		line: 21
+		vis: "pub"
+		attrs: [MakeAttr("DebugMask", "", 20)]
+		typeParams: []
+		fields: [MakeField("x", "I64", [], 22)]
+	})
+	// 4. Field-only attribute applied directly to an enum
+	snap.enums.Push(gen.EnumInfo{
+		name: "MisplacedEnumAttr"
+		modAlias: ""
+		file: "src/model.lin"
+		line: 31
+		vis: "pub"
+		attrs: [MakeAttr("Debug", "", 29), MakeAttr("DebugSkip", "", 30)]
+		typeParams: []
+		baseType: ""
+		variants: [gen.EnumVariantInfo{ name: "A"; payloadTypes: [] }]
+	})
+	// 5. Marker derive attribute passed an argument
+	snap.structs.Push(gen.StructInfo{
+		name: "MarkerWithArg"
+		modAlias: ""
+		file: "src/model.lin"
+		line: 41
+		vis: "pub"
+		attrs: [MakeAttr1("Clone", "extra", "x", 40)]
+		typeParams: []
+		fields: [MakeField("x", "I64", [], 42)]
+	})
+	// 6. Unknown named argument on field-level derive attributes
+	snap.structs.Push(gen.StructInfo{
+		name: "BadFieldArgs"
+		modAlias: ""
+		file: "src/model.lin"
+		line: 51
+		vis: "pub"
+		attrs: [MakeAttr("Debug", "", 50), MakeAttr("Builder", "", 50)]
+		typeParams: []
+		fields: [MakeField("s", "String", [MakeAttr1("DebugMask", "bad", "x", 52)], 53), MakeField("n", "I64", [MakeAttr1("BuilderDefault", "bad", "1", 54)], 55)]
+	})
+
+	let res = GenerateFromSnapshot(snap)
+	t.Equal(res.0, "", "no partial code should be emitted when all types fail validation")
+	t.Equal(res.1.Len(), 7, "expected 7 diagnostics for unknown/misplaced attributes")
+
+	var sawUnknown = false
+	var sawTypeOnField = false
+	var sawFieldOnStruct = false
+	var sawFieldOnEnum = false
+	var sawMarkerArg = false
+	var sawMaskArg = false
+	var sawDefaultArg = false
+	for d in res.1 {
+		t.Equal(d.severity, "error")
+		if d.message.Contains("unknown derive attribute '@drv.Bogus' on struct 'UnknownAttrStruct'") && d.line == 5 {
+			sawUnknown = true
+		}
+		if d.message.Contains("@Clone cannot be applied to field 'MisplacedFieldAttr.x'") && d.line == 13 {
+			sawTypeOnField = true
+		}
+		if d.message.Contains("@DebugMask can only be applied to struct fields, not struct 'MisplacedStructAttr'") && d.line == 20 {
+			sawFieldOnStruct = true
+		}
+		if d.message.Contains("@DebugSkip can only be applied to struct fields, not enum 'MisplacedEnumAttr'") && d.line == 30 {
+			sawFieldOnEnum = true
+		}
+		if d.message.Contains("@Clone on struct 'MarkerWithArg' does not accept arguments") && d.line == 40 {
+			sawMarkerArg = true
+		}
+		if d.message.Contains("unknown argument 'bad' on @DebugMask for field 'BadFieldArgs.s'") && d.line == 52 {
+			sawMaskArg = true
+		}
+		if d.message.Contains("unknown argument 'bad' on @BuilderDefault for field 'BadFieldArgs.n'") && d.line == 54 {
+			sawDefaultArg = true
+		}
+	}
+	t.Assert(sawUnknown, "expected unknown derive attribute diagnostic")
+	t.Assert(sawTypeOnField, "expected misplaced type attribute on field diagnostic")
+	t.Assert(sawFieldOnStruct, "expected misplaced field attribute on struct diagnostic")
+	t.Assert(sawFieldOnEnum, "expected misplaced field attribute on enum diagnostic")
+	t.Assert(sawMarkerArg, "expected disallowed argument on marker attribute diagnostic")
+	t.Assert(sawMaskArg, "expected unknown @DebugMask argument diagnostic")
+	t.Assert(sawDefaultArg, "expected unknown @BuilderDefault argument diagnostic")
+}
+
+@Bench
+fun BenchGenerateDeriveSnapshot(b: ^testing.Bench) {
+	var snap = EmptySnapshot()
+	var fi = 0
+	for fi < 12 {
+		snap.structs.Push(gen.StructInfo{
+			name: "BenchModel" + I64ToString(fi)
+			modAlias: ""
+			file: "src/model.lin"
+			line: 10 + fi
+			vis: "pub"
+			attrs: [MakeAttr("Debug", "", 1), MakeAttr("Clone", "", 1), MakeAttr("Builder", "", 1), MakeAttr("DeriveEq", "", 1)]
+			typeParams: []
+			fields: [MakeField("id", "I64", [], 12), MakeField("name", "String", [], 13), MakeField("secret", "String", [MakeAttr("DebugMask", "", 14)], 15), MakeField("tags", "List[String]", [], 16), MakeField("scores", "Map[String,I64]", [], 17), MakeField("note", "?String", [], 18)]
+		})
+		fi += 1
+	}
+	b.SetBytes(12 * 6)
+	b.Iter(() => { b.Keep(GenerateFromSnapshot(snap)) })
+}
