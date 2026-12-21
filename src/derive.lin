@@ -175,6 +175,8 @@ pub fun QuoteLinString(s: String) -> String {
 			sb.Append("\\r")
 		} else if b == b'\t' {
 			sb.Append("\\t")
+		} else if b == b'$' {
+			sb.Append("\\$")
 		} else if b < ASCII_CTRL_LIMIT {
 			let v = b as I64
 			sb.Append("\\u00")

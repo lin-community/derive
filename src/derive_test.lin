@@ -107,6 +107,11 @@ fun TestMarkerAttributesCodeWriterAndHelpers(t: ^testing.Test) {
 	t.Equal(ToPascalCase(""), "")
 
 	t.Equal(QuoteLinString("alice"), "\"alice\"")
+	t.Equal(QuoteLinString("$" + "{expr}"), "\"\\\${expr}\"")
+	t.Equal(QuoteLinString("$" + "{HOME}"), "\"\\\${HOME}\"")
+	t.Equal(QuoteLinString("$"), "\"\\$\"")
+	t.Equal(QuoteLinString("cost: $5"), "\"cost: \\$5\"")
+
 	t.Equal(QuoteLinString("a\"b\\c\nd\re\tf"), "\"a\\\"b\\\\c\\nd\\re\\tf\"")
 
 	var w = CodeWriter.New()
@@ -116,6 +121,53 @@ fun TestMarkerAttributesCodeWriterAndHelpers(t: ^testing.Test) {
 	w.Dedent()
 	w.Line("}")
 	t.Equal(w.Build(), "def Demo {\n\tpub fun Value() -> I64 { 42 }\n}\n")
+}
+
+@Test
+fun TestQuoteLinStringDollarEscapingEndToEnd(t: ^testing.Test) {
+	var snap = EmptySnapshot()
+	snap.structs.Push(gen.StructInfo{
+		name: "TokenBox"
+		modAlias: ""
+		file: "src/token.lin"
+		line: 4
+		vis: "pub"
+		attrs: [MakeAttr("Debug", "", 3)]
+		typeParams: []
+		fields: [MakeField("token", "String", [MakeAttr1("DebugMask", "mask", "$" + "{HOME}", 5)], 6)]
+	})
+	let res = GenerateFromSnapshot(snap)
+	t.Equal(res.1.Len(), 0, "expected zero diagnostics for dollar mask struct")
+	let code = res.0
+	t.Assert(code.Contains("\\\${HOME}"), "generated Debug literal must escape dollar interpolation: " + code)
+
+	let tmp = t.TempDir().Replace("\\", "/")
+	let proj = tmp + "/dollar_mask_app"
+	t.Assert(fs.EnsureDir(proj + "/src").Ok() != .None)
+	t.Assert(fs.WriteText(proj + "/lin.toml", "[package]\nname = \"dollar_mask_app\"\nversion = \"0.1.0\"\nentry = \"src\"\n").Ok() != .None)
+	t.Assert(fs.WriteText(proj + "/src/token.lin", "pub struct TokenBox {\n\tpub token: String\n}\n").Ok() != .None)
+	t.Assert(fs.WriteText(proj + "/src/derive.gen.lin", code).Ok() != .None)
+	t.Assert(fs.WriteText(proj + "/src/token_test.lin", """
+		@file:When(BuildTarget.IS_TEST)
+
+		import std.testing
+
+		@Test
+		fun TestLiteralDollarMask(t: ^testing.Test) {
+			let v = TokenBox{ token: "x" }
+			let dbg = v.DebugString()
+			t.Assert(dbg.Contains("$" + "{HOME}"), dbg)
+			t.Assert(dbg.Contains("TokenBox{ token: "), dbg)
+		}
+		""").Ok() != .None)
+
+	let linBin = FindLocalLinBinary()
+	if linBin != "" {
+		let checkRc = os.RunCmd("'" + linBin + "' check '" + proj + "'")
+		t.Equal(checkRc, 0, "generated code with escaped dollar mask must pass lin check")
+		let testRc = os.RunCmd("'" + linBin + "' test '" + proj + "' --no-cache")
+		t.Equal(testRc, 0, "generated code with escaped dollar mask must execute with literal mask")
+	}
 }
 
 @Test
@@ -659,14 +711,14 @@ fun TestAllPrimitiveAndCompositeTypeDerivations(t: ^testing.Test) {
 		attrs: [MakeAttr("Debug", "", 1), MakeAttr("Clone", "", 1), MakeAttr("Builder", "", 1), MakeAttr("DeriveEq", "", 1)]
 		typeParams: []
 		fields: [MakeField("i8v", "I8", [], 3), MakeField("i16v", "I16", [], 4), MakeField("i32v", "I32", [], 5), MakeField("i64v", "I64", [], 6), MakeField("u8v", "U8", [], 7), MakeField("u16v", "U16", [], 8), MakeField("u32v", "U32", [], 9), MakeField("u64v", "U64", [], 10), MakeField("f32v", "F32", [], 11), MakeField("f64v", "F64", [], 12), MakeField("flag", "Bool", [], 13), MakeField("ch", "Char", [], 14), MakeField("pair", "AnonPos(I64,String)", [], 15), MakeField("outcome", "Result[I64,String]", [], 16), MakeField("fixedArr", "Array[I64,2]", [], 17), gen.FieldInfo{
-		name: "aliasedId"
-		line: 18
-		typ: "UserId"
-		resolvedType: "I64"
-		vis: "pub"
-		isLet: false
-		attrs: []
-	}]
+			name: "aliasedId"
+			line: 18
+			typ: "UserId"
+			resolvedType: "I64"
+			vis: "pub"
+			isLet: false
+			attrs: []
+		}]
 	})
 
 	let res = GenerateFromSnapshot(snap)
