@@ -4,6 +4,16 @@ import std.testing
 import std.gen
 import std.fs
 import std.os
+import std.process
+
+fun RunLinCmd(linBin: String, args: List[String]) -> I64 {
+	var cmd = process.Command.New(linBin)
+	cmd.Args(args.AsSlice())
+	match cmd.Status() {
+		.Ok(rc) => rc
+		.Err(_) => -1
+	}
+}
 
 // Verify marker @Attribute structs attach cleanly to real Lin structs, fields, and enums.
 
@@ -34,6 +44,11 @@ enum AnnotatedSampleEnum {
 fun FindLocalLinBinary() -> String {
 	let envBin = os.Env("LIN_BIN")
 	if envBin.Len() > 0 && fs.Exists(envBin) { return envBin }
+	if BuildTarget.OS == .Windows {
+		if fs.Exists("./lin/.lin/bin/lin.exe") { return "./lin/.lin/bin/lin.exe" }
+		if fs.Exists("../lin/.lin/bin/lin.exe") { return "../lin/.lin/bin/lin.exe" }
+		return ""
+	}
 	if fs.Exists("./lin/.lin/bin/lin") { return "./lin/.lin/bin/lin" }
 	if fs.Exists("../lin/.lin/bin/lin") { return "../lin/.lin/bin/lin" }
 	""
@@ -71,7 +86,7 @@ fun MakeField(name: String, typ: String, attrs: List[gen.AttrInfo], line: I64) -
 		line: line
 		typ: typ
 		resolvedType: typ
-		vis: "pub"
+		vis: .Pub
 		isLet: false
 		attrs: attrs
 	}
@@ -126,7 +141,7 @@ fun TestGenerateDebugForStructsAndEnums(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/user.lin"
 		line: 5
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 4)]
 		typeParams: []
 		fields: [MakeField("id", "I64", [], 6), MakeField("name", "String", [], 7), MakeField("secret", "String", [MakeAttr("DebugMask", "", 8)], 9), MakeField("apiKey", "String", [MakeAttr1("DebugMask", "mask", "[REDACTED]", 10)], 11), MakeField("internalNote", "String", [MakeAttr("DebugSkip", "", 12)], 13), MakeField("tags", "List[String]", [], 14), MakeField("nick", "?String", [], 15)]
@@ -136,7 +151,7 @@ fun TestGenerateDebugForStructsAndEnums(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/user.lin"
 		line: 20
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "derive", 19)]
 		typeParams: []
 		fields: [MakeField("token", "String", [MakeAttr("DebugSkip", "", 21)], 22)]
@@ -146,7 +161,7 @@ fun TestGenerateDebugForStructsAndEnums(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/user.lin"
 		line: 26
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 25)]
 		typeParams: []
 		baseType: ""
@@ -185,7 +200,7 @@ fun TestGenerateCloneAndEqualsDeepContainers(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 3
-		vis: "pub"
+		vis: .Pub
 		attrs: []
 		typeParams: []
 		baseType: ""
@@ -197,7 +212,7 @@ fun TestGenerateCloneAndEqualsDeepContainers(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 9
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Clone", "drv", 7), MakeAttr("DeriveEq", "drv", 8)]
 		typeParams: []
 		fields: [MakeField("label", "String", [], 10)]
@@ -207,7 +222,7 @@ fun TestGenerateCloneAndEqualsDeepContainers(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 15
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Clone", "drv", 13), MakeAttr("Equals", "drv", 14)]
 		typeParams: []
 		fields: [MakeField("title", "String", [], 16), MakeField("color", "Color", [], 17), MakeField("meta", "Meta", [], 18), MakeField("optMeta", "Option[Meta]", [], 19), MakeField("lines", "List[String]", [], 20), MakeField("metrics", "Map[String,List[I64]]", [], 21)]
@@ -218,7 +233,7 @@ fun TestGenerateCloneAndEqualsDeepContainers(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 25
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Equals", "", 24)]
 		typeParams: []
 		baseType: ""
@@ -245,7 +260,7 @@ fun TestGenerateBuilderAndDefaults(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/config.lin"
 		line: 4
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Builder", "", 3)]
 		typeParams: []
 		fields: [MakeField("host", "String", [], 5), MakeField("listen_port", "I64", [MakeAttr1("BuilderDefault", "expr", "8080", 6)], 7), MakeField("tlsCert", "Option[String]", [], 8), MakeField(" nestedOpt ", "Option[Option[I64]]", [], 9)]
@@ -275,7 +290,7 @@ fun TestDiagnosticsOnInvalidTargetsAndConstructs(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/bad.lin"
 		line: 10
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Builder", "", 9)]
 		typeParams: []
 		baseType: ""
@@ -287,7 +302,7 @@ fun TestDiagnosticsOnInvalidTargetsAndConstructs(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/bad.lin"
 		line: 16
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 15)]
 		typeParams: ["T"]
 		fields: [MakeField("value", "T", [], 17)]
@@ -298,7 +313,7 @@ fun TestDiagnosticsOnInvalidTargetsAndConstructs(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/bad.lin"
 		line: 22
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 20), MakeAttr("Builder", "", 21)]
 		typeParams: []
 		fields: [MakeField("secret", "String", [MakeAttr("DebugSkip", "", 23), MakeAttr("DebugMask", "", 24)], 25), MakeField("port", "I64", [MakeAttr1("BuilderDefault", "expr", "   ", 26)], 27), MakeField("user_id", "I64", [], 28), MakeField("userId", "I64", [], 29)]
@@ -311,7 +326,7 @@ fun TestDiagnosticsOnInvalidTargetsAndConstructs(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/bad.lin"
 		line: 35
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Clone", "", 34)]
 		typeParams: []
 		params: []
@@ -330,7 +345,7 @@ fun TestDiagnosticsOnInvalidTargetsAndConstructs(t: ^testing.Test) {
 	var sawCollision = false
 	var sawFuncAttr = false
 	for d in res.1 {
-		t.Equal(d.severity, "error")
+		t.Equal(d.severity, gen.DiagnosticSeverity.Error)
 		t.Equal(d.file, "src/bad.lin")
 		if d.message.Contains("@Builder can only be applied to structs, not enum 'BadEnum'") && d.line == 9 {
 			sawEnumBuilder = true
@@ -601,9 +616,9 @@ fun TestEndToEndGeneratedLinCodeCompilesAndExecutes(t: ^testing.Test) {
 
 	let linBin = FindLocalLinBinary()
 	if linBin != "" {
-		let checkRc = os.RunCmd("'" + linBin + "' check '" + projDir + "'")
+		let checkRc = RunLinCmd(linBin, ["check", projDir])
 		t.Equal(checkRc, 0, "lin check on generated derive.gen.lin + consumer project must pass")
-		let testRc = os.RunCmd("'" + linBin + "' test '" + projDir + "' --no-cache")
+		let testRc = RunLinCmd(linBin, ["test", projDir, "--no-cache"])
 		t.Equal(testRc, 0, "lin test on generated derive.gen.lin + consumer project must pass")
 	}
 
@@ -641,7 +656,7 @@ fun TestEndToEndGeneratedLinCodeCompilesAndExecutes(t: ^testing.Test) {
 			t.Assert(fs.WriteText(semProj + "/derive_gen.lin", semGenEntry).Ok() != .None)
 			t.Assert(fs.WriteText(semProj + "/src/user.lin", semMain).Ok() != .None)
 			t.Assert(fs.WriteText(semProj + "/src/user_test.lin", semTest).Ok() != .None)
-			let semRc = os.RunCmd("'" + linBin + "' test '" + semProj + "' --no-cache")
+			let semRc = RunLinCmd(linBin, ["test", semProj, "--no-cache"])
 			t.Equal(semRc, 0, "full [[generators]] phase=sem pipeline invoking derive.RunCli() must pass")
 		}
 	}
@@ -655,18 +670,18 @@ fun TestAllPrimitiveAndCompositeTypeDerivations(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/scalars.lin"
 		line: 2
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 1), MakeAttr("Clone", "", 1), MakeAttr("Builder", "", 1), MakeAttr("DeriveEq", "", 1)]
 		typeParams: []
 		fields: [MakeField("i8v", "I8", [], 3), MakeField("i16v", "I16", [], 4), MakeField("i32v", "I32", [], 5), MakeField("i64v", "I64", [], 6), MakeField("u8v", "U8", [], 7), MakeField("u16v", "U16", [], 8), MakeField("u32v", "U32", [], 9), MakeField("u64v", "U64", [], 10), MakeField("f32v", "F32", [], 11), MakeField("f64v", "F64", [], 12), MakeField("flag", "Bool", [], 13), MakeField("ch", "Char", [], 14), MakeField("pair", "AnonPos(I64,String)", [], 15), MakeField("outcome", "Result[I64,String]", [], 16), MakeField("fixedArr", "Array[I64,2]", [], 17), gen.FieldInfo{
-		name: "aliasedId"
-		line: 18
-		typ: "UserId"
-		resolvedType: "I64"
-		vis: "pub"
-		isLet: false
-		attrs: []
-	}]
+			name: "aliasedId"
+			line: 18
+			typ: "UserId"
+			resolvedType: "I64"
+			vis: .Pub
+			isLet: false
+			attrs: []
+		}]
 	})
 
 	let res = GenerateFromSnapshot(snap)
@@ -689,7 +704,7 @@ fun TestAllPrimitiveAndCompositeTypeDerivations(t: ^testing.Test) {
 
 	let linBin = FindLocalLinBinary()
 	if linBin != "" {
-		let rc = os.RunCmd("'" + linBin + "' check '" + proj + "'")
+		let rc = RunLinCmd(linBin, ["check", proj])
 		t.Equal(rc, 0, "ScalarMatrix generated code must pass lin check")
 	}
 }
@@ -710,7 +725,7 @@ fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 6
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Bogus", "drv", 5)]
 		typeParams: []
 		fields: [MakeField("x", "I64", [], 7)]
@@ -721,7 +736,7 @@ fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 11
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 10)]
 		typeParams: []
 		fields: [MakeField("x", "I64", [MakeAttr("Clone", "", 13)], 14)]
@@ -732,7 +747,7 @@ fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 21
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("DebugMask", "", 20)]
 		typeParams: []
 		fields: [MakeField("x", "I64", [], 22)]
@@ -743,7 +758,7 @@ fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 31
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 29), MakeAttr("DebugSkip", "", 30)]
 		typeParams: []
 		baseType: ""
@@ -755,7 +770,7 @@ fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 41
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr1("Clone", "extra", "x", 40)]
 		typeParams: []
 		fields: [MakeField("x", "I64", [], 42)]
@@ -766,7 +781,7 @@ fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 51
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 50), MakeAttr("Builder", "", 50)]
 		typeParams: []
 		fields: [MakeField("s", "String", [MakeAttr1("DebugMask", "bad", "x", 52)], 53), MakeField("n", "I64", [MakeAttr1("BuilderDefault", "bad", "1", 54)], 55)]
@@ -784,7 +799,7 @@ fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
 	var sawMaskArg = false
 	var sawDefaultArg = false
 	for d in res.1 {
-		t.Equal(d.severity, "error")
+		t.Equal(d.severity, gen.DiagnosticSeverity.Error)
 		if d.message.Contains("unknown derive attribute '@drv.Bogus' on struct 'UnknownAttrStruct'") && d.line == 5 {
 			sawUnknown = true
 		}
@@ -826,7 +841,7 @@ fun BenchGenerateDeriveSnapshot(b: ^testing.Bench) {
 			modAlias: ""
 			file: "src/model.lin"
 			line: 10 + fi
-			vis: "pub"
+			vis: .Pub
 			attrs: [MakeAttr("Debug", "", 1), MakeAttr("Clone", "", 1), MakeAttr("Builder", "", 1), MakeAttr("DeriveEq", "", 1)]
 			typeParams: []
 			fields: [MakeField("id", "I64", [], 12), MakeField("name", "String", [], 13), MakeField("secret", "String", [MakeAttr("DebugMask", "", 14)], 15), MakeField("tags", "List[String]", [], 16), MakeField("scores", "Map[String,I64]", [], 17), MakeField("note", "?String", [], 18)]

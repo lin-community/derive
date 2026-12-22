@@ -301,7 +301,7 @@ def DeriveEngine {
 
 	fun AddError(var self, file: String, line: I64, msg: String) {
 		self.diags.Push(gen.GenDiagnostic{
-			severity: "error"
+			severity: .Error
 			file: file
 			line: line
 			message: msg
@@ -567,7 +567,7 @@ def DeriveEngine {
 				let fld = st.fields[visibleIndices[vi]]
 				let prefix = if vi == 0 { fld.name + ": " } else { ", " + fld.name + ": " }
 				if let .Some(maskAttr) = self.GetAttr(fld.attrs, "DebugMask") {
-					let rawMask = maskAttr.Arg("mask", 0)
+					let rawMask = maskAttr.Arg("mask", 0) ?? ""
 					let maskVal = if rawMask.Len() > 0 { rawMask } else { DEFAULT_DEBUG_MASK }
 					self.body.LineParts(["sb.Append(", QuoteLinString(prefix + QuoteLinString(maskVal)), ")"])
 				} else {
@@ -1193,7 +1193,7 @@ def DeriveEngine {
 				self.body.Indent()
 				self.body.Line(".Some(__v) => __v")
 				if let .Some(defAttr) = self.GetAttr(fld.attrs, "BuilderDefault") {
-					let defExpr = defAttr.Arg("expr", 0).Trim()
+					let defExpr = (defAttr.Arg("expr", 0) ?? "").Trim()
 					self.body.Line(".None => " + defExpr)
 				} else if type_parser.IsOptionalSpec(dispSpec) {
 					self.body.Line(".None => .None")
@@ -1336,7 +1336,7 @@ def DeriveEngine {
 				seenPascal.Add(pascal)
 
 				if let .Some(defAttr) = self.GetAttr(fld.attrs, "BuilderDefault") {
-					if defAttr.Arg("expr", 0).Trim().Len() == 0 && self.UnknownArgName(defAttr, "expr").Len() == 0 {
+					if (defAttr.Arg("expr", 0) ?? "").Trim().Len() == 0 && self.UnknownArgName(defAttr, "expr").Len() == 0 {
 						let aln = if defAttr.line > 0 { defAttr.line } else { fldLine }
 						self.AddError(st.file, aln, "@BuilderDefault on field '" + st.name + "." + fld.name + "' requires a non-empty Lin expression")
 						hasErr = true
@@ -1632,7 +1632,7 @@ pub fun GenerateFromSnapshot(snap: gen.Snapshot) -> struct(String, Diagnostics) 
 pub fun GenerateFromJson(snapshotJson: String) -> Result[struct(String, Diagnostics), String] {
 	match gen.ParseSnapshot(snapshotJson) {
 		.Ok(snap) => .Ok(GenerateFromSnapshot(snap))
-		.Err(e) => .Err(e)
+		.Err(e) => .Err(e.ToString())
 	}
 }
 
@@ -1645,7 +1645,7 @@ pub fun GenerateOutput(snap: gen.Snapshot) -> gen.GenOutput {
 	}
 	var hasError = false
 	for d in res.1 {
-		if d.severity == "error" {
+		if d.severity == .Error {
 			hasError = true
 			break
 		}
@@ -1656,22 +1656,29 @@ pub fun GenerateOutput(snap: gen.Snapshot) -> gen.GenOutput {
 	out
 }
 
+fun EmitResultCode(out: gen.GenOutput, outputDir: String, diagOutPath: String) -> I64 {
+	match out.EmitTo(outputDir, diagOutPath) {
+		.Ok(st) => st.ExitCode()
+		.Err(_) => 1
+	}
+}
+
 /// Executes the generator against explicit `outputDir`, `snapshotJson`, and `diagOutPath`, returning exit code `0` or `1`.
 pub fun RunWithInput(outputDir: String, snapshotJson: String, diagOutPath: String) -> I64 {
 	if snapshotJson.Trim().Len() == 0 {
 		var errOut = gen.GenOutput.New()
 		errOut.Error("", 0, "derive generator requires a non-empty semantic snapshot (set phase = \"sem\" in [[generators]])")
-		return errOut.EmitTo(outputDir, diagOutPath)
+		return EmitResultCode(errOut, outputDir, diagOutPath)
 	}
 	match gen.ParseSnapshot(snapshotJson) {
 		.Ok(snap) => {
 			let out = GenerateOutput(snap)
-			out.EmitTo(outputDir, diagOutPath)
+			EmitResultCode(out, outputDir, diagOutPath)
 		}
 		.Err(err) => {
 			var errOut = gen.GenOutput.New()
-			errOut.Error("", 0, "failed to parse semantic snapshot: " + err)
-			errOut.EmitTo(outputDir, diagOutPath)
+			errOut.Error("", 0, "failed to parse semantic snapshot: " + err.ToString())
+			EmitResultCode(errOut, outputDir, diagOutPath)
 		}
 	}
 }
@@ -1679,7 +1686,10 @@ pub fun RunWithInput(outputDir: String, snapshotJson: String, diagOutPath: Strin
 /// CLI entrypoint helper for `[[generators]]` (`phase = "sem"`): reads `LIN_GEN_*` environment variables via `std.gen.ReadInput()`,
 /// emits `derive.gen.lin` and any diagnostics, and returns `0` on success or `1` on error.
 pub fun RunCli() -> I64 {
-	let inp = gen.ReadInput()
+	let inp = match gen.ReadInput() {
+		.Ok(v) => v
+		.Err(_) => return 1
+	}
 	RunWithInput(inp.outputDir, inp.snapshotJson, inp.diagOutPath)
 }
 
