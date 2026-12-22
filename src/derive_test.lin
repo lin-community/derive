@@ -1,9 +1,10 @@
-@file:When(BuildTarget.IS_TEST)
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS)
 
 import std.testing
 import std.gen
 import std.fs
 import std.os
+import std.process
 
 // Verify marker @Attribute structs attach cleanly to real Lin structs, fields, and enums.
 
@@ -39,6 +40,18 @@ fun FindLocalLinBinary() -> String {
 	""
 }
 
+fun RunLin(linBin: String, args: List[String]) -> I64 {
+	var cmd = process.Command.New(linBin)
+	cmd.Args(args.AsSlice())
+	match cmd.Status() {
+		.Ok(code) => code
+		.Err(e) => {
+			os.WriteStderr("derive test: failed to run lin: " + e.ToString() + "\n")
+			-1
+		}
+	}
+}
+
 fun FindLocalDeriveDir() -> String {
 	if fs.Exists("./lin.toml") && fs.Exists("./src/derive.lin") { return "." }
 	if fs.Exists("./derive/lin.toml") && fs.Exists("./derive/src/derive.lin") {
@@ -71,7 +84,7 @@ fun MakeField(name: String, typ: String, attrs: List[gen.AttrInfo], line: I64) -
 		line: line
 		typ: typ
 		resolvedType: typ
-		vis: "pub"
+		vis: .Pub
 		isLet: false
 		attrs: attrs
 	}
@@ -131,7 +144,7 @@ fun TestQuoteLinStringDollarEscapingEndToEnd(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/token.lin"
 		line: 4
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 3)]
 		typeParams: []
 		fields: [MakeField("token", "String", [MakeAttr1("DebugMask", "mask", "$" + "{HOME}", 5)], 6)]
@@ -163,9 +176,9 @@ fun TestQuoteLinStringDollarEscapingEndToEnd(t: ^testing.Test) {
 
 	let linBin = FindLocalLinBinary()
 	if linBin != "" {
-		let checkRc = os.RunCmd("'" + linBin + "' check '" + proj + "'")
+		let checkRc = RunLin(linBin, ["check", proj])
 		t.Equal(checkRc, 0, "generated code with escaped dollar mask must pass lin check")
-		let testRc = os.RunCmd("'" + linBin + "' test '" + proj + "' --no-cache")
+		let testRc = RunLin(linBin, ["test", proj, "--no-cache"])
 		t.Equal(testRc, 0, "generated code with escaped dollar mask must execute with literal mask")
 	}
 }
@@ -178,7 +191,7 @@ fun TestGenerateDebugForStructsAndEnums(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/user.lin"
 		line: 5
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 4)]
 		typeParams: []
 		fields: [MakeField("id", "I64", [], 6), MakeField("name", "String", [], 7), MakeField("secret", "String", [MakeAttr("DebugMask", "", 8)], 9), MakeField("apiKey", "String", [MakeAttr1("DebugMask", "mask", "[REDACTED]", 10)], 11), MakeField("internalNote", "String", [MakeAttr("DebugSkip", "", 12)], 13), MakeField("tags", "List[String]", [], 14), MakeField("nick", "?String", [], 15)]
@@ -188,7 +201,7 @@ fun TestGenerateDebugForStructsAndEnums(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/user.lin"
 		line: 20
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "derive", 19)]
 		typeParams: []
 		fields: [MakeField("token", "String", [MakeAttr("DebugSkip", "", 21)], 22)]
@@ -198,7 +211,7 @@ fun TestGenerateDebugForStructsAndEnums(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/user.lin"
 		line: 26
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 25)]
 		typeParams: []
 		baseType: ""
@@ -237,7 +250,7 @@ fun TestGenerateCloneAndEqualsDeepContainers(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 3
-		vis: "pub"
+		vis: .Pub
 		attrs: []
 		typeParams: []
 		baseType: ""
@@ -249,7 +262,7 @@ fun TestGenerateCloneAndEqualsDeepContainers(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 9
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Clone", "drv", 7), MakeAttr("DeriveEq", "drv", 8)]
 		typeParams: []
 		fields: [MakeField("label", "String", [], 10)]
@@ -259,7 +272,7 @@ fun TestGenerateCloneAndEqualsDeepContainers(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 15
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Clone", "drv", 13), MakeAttr("Equals", "drv", 14)]
 		typeParams: []
 		fields: [MakeField("title", "String", [], 16), MakeField("color", "Color", [], 17), MakeField("meta", "Meta", [], 18), MakeField("optMeta", "Option[Meta]", [], 19), MakeField("lines", "List[String]", [], 20), MakeField("metrics", "Map[String,List[I64]]", [], 21)]
@@ -270,7 +283,7 @@ fun TestGenerateCloneAndEqualsDeepContainers(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 25
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Equals", "", 24)]
 		typeParams: []
 		baseType: ""
@@ -280,8 +293,9 @@ fun TestGenerateCloneAndEqualsDeepContainers(t: ^testing.Test) {
 	let res = GenerateFromSnapshot(snap)
 	t.Equal(res.1.Len(), 0)
 	let code = res.0
-	t.Assert(code.Contains("import std.strings"), "String.Clone requires std.strings import")
-	t.Assert(code.Contains("(self.title).Clone()"), "String field should call .Clone()")
+	t.Assert(code.Contains("fun __derive_clone_str(s: String) -> String"), "String field should use self-contained clone helper")
+	t.Assert(!code.Contains("import std.strings"), "generated code must not re-import std.strings (avoids SEM051 duplicate std module under sem generators)")
+	t.Assert(code.Contains("__derive_clone_str(self.title)"), "String field should call __derive_clone_str helper")
 	t.Assert(code.Contains("color: self.color"), "non-@Clone local enum should copy by value")
 	t.Assert(code.Contains("(self.meta).Clone()"), "nested @Clone struct should call .Clone()")
 	t.Assert(code.Contains("if !(self.meta).Equals(other.meta)"), "nested @DeriveEq struct should call .Equals()")
@@ -297,7 +311,7 @@ fun TestGenerateBuilderAndDefaults(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/config.lin"
 		line: 4
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Builder", "", 3)]
 		typeParams: []
 		fields: [MakeField("host", "String", [], 5), MakeField("listen_port", "I64", [MakeAttr1("BuilderDefault", "expr", "8080", 6)], 7), MakeField("tlsCert", "Option[String]", [], 8), MakeField(" nestedOpt ", "Option[Option[I64]]", [], 9)]
@@ -327,7 +341,7 @@ fun TestDiagnosticsOnInvalidTargetsAndConstructs(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/bad.lin"
 		line: 10
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Builder", "", 9)]
 		typeParams: []
 		baseType: ""
@@ -339,7 +353,7 @@ fun TestDiagnosticsOnInvalidTargetsAndConstructs(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/bad.lin"
 		line: 16
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 15)]
 		typeParams: ["T"]
 		fields: [MakeField("value", "T", [], 17)]
@@ -350,7 +364,7 @@ fun TestDiagnosticsOnInvalidTargetsAndConstructs(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/bad.lin"
 		line: 22
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 20), MakeAttr("Builder", "", 21)]
 		typeParams: []
 		fields: [MakeField("secret", "String", [MakeAttr("DebugSkip", "", 23), MakeAttr("DebugMask", "", 24)], 25), MakeField("port", "I64", [MakeAttr1("BuilderDefault", "expr", "   ", 26)], 27), MakeField("user_id", "I64", [], 28), MakeField("userId", "I64", [], 29)]
@@ -363,7 +377,7 @@ fun TestDiagnosticsOnInvalidTargetsAndConstructs(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/bad.lin"
 		line: 35
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Clone", "", 34)]
 		typeParams: []
 		params: []
@@ -382,7 +396,7 @@ fun TestDiagnosticsOnInvalidTargetsAndConstructs(t: ^testing.Test) {
 	var sawCollision = false
 	var sawFuncAttr = false
 	for d in res.1 {
-		t.Equal(d.severity, "error")
+		t.Equal(d.severity.ToString(), "error")
 		t.Equal(d.file, "src/bad.lin")
 		if d.message.Contains("@Builder can only be applied to structs, not enum 'BadEnum'") && d.line == 9 {
 			sawEnumBuilder = true
@@ -653,9 +667,9 @@ fun TestEndToEndGeneratedLinCodeCompilesAndExecutes(t: ^testing.Test) {
 
 	let linBin = FindLocalLinBinary()
 	if linBin != "" {
-		let checkRc = os.RunCmd("'" + linBin + "' check '" + projDir + "'")
+		let checkRc = RunLin(linBin, ["check", projDir])
 		t.Equal(checkRc, 0, "lin check on generated derive.gen.lin + consumer project must pass")
-		let testRc = os.RunCmd("'" + linBin + "' test '" + projDir + "' --no-cache")
+		let testRc = RunLin(linBin, ["test", projDir, "--no-cache"])
 		t.Equal(testRc, 0, "lin test on generated derive.gen.lin + consumer project must pass")
 	}
 
@@ -693,7 +707,7 @@ fun TestEndToEndGeneratedLinCodeCompilesAndExecutes(t: ^testing.Test) {
 			t.Assert(fs.WriteText(semProj + "/derive_gen.lin", semGenEntry).Ok() != .None)
 			t.Assert(fs.WriteText(semProj + "/src/user.lin", semMain).Ok() != .None)
 			t.Assert(fs.WriteText(semProj + "/src/user_test.lin", semTest).Ok() != .None)
-			let semRc = os.RunCmd("'" + linBin + "' test '" + semProj + "' --no-cache")
+			let semRc = RunLin(linBin, ["test", semProj, "--no-cache"])
 			t.Equal(semRc, 0, "full [[generators]] phase=sem pipeline invoking derive.RunCli() must pass")
 		}
 	}
@@ -707,7 +721,7 @@ fun TestAllPrimitiveAndCompositeTypeDerivations(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/scalars.lin"
 		line: 2
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 1), MakeAttr("Clone", "", 1), MakeAttr("Builder", "", 1), MakeAttr("DeriveEq", "", 1)]
 		typeParams: []
 		fields: [MakeField("i8v", "I8", [], 3), MakeField("i16v", "I16", [], 4), MakeField("i32v", "I32", [], 5), MakeField("i64v", "I64", [], 6), MakeField("u8v", "U8", [], 7), MakeField("u16v", "U16", [], 8), MakeField("u32v", "U32", [], 9), MakeField("u64v", "U64", [], 10), MakeField("f32v", "F32", [], 11), MakeField("f64v", "F64", [], 12), MakeField("flag", "Bool", [], 13), MakeField("ch", "Char", [], 14), MakeField("pair", "AnonPos(I64,String)", [], 15), MakeField("outcome", "Result[I64,String]", [], 16), MakeField("fixedArr", "Array[I64,2]", [], 17), gen.FieldInfo{
@@ -715,7 +729,7 @@ fun TestAllPrimitiveAndCompositeTypeDerivations(t: ^testing.Test) {
 			line: 18
 			typ: "UserId"
 			resolvedType: "I64"
-			vis: "pub"
+			vis: .Pub
 			isLet: false
 			attrs: []
 		}]
@@ -741,7 +755,7 @@ fun TestAllPrimitiveAndCompositeTypeDerivations(t: ^testing.Test) {
 
 	let linBin = FindLocalLinBinary()
 	if linBin != "" {
-		let rc = os.RunCmd("'" + linBin + "' check '" + proj + "'")
+		let rc = RunLin(linBin, ["check", proj])
 		t.Equal(rc, 0, "ScalarMatrix generated code must pass lin check")
 	}
 }
@@ -762,7 +776,7 @@ fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 6
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Bogus", "drv", 5)]
 		typeParams: []
 		fields: [MakeField("x", "I64", [], 7)]
@@ -773,7 +787,7 @@ fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 11
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 10)]
 		typeParams: []
 		fields: [MakeField("x", "I64", [MakeAttr("Clone", "", 13)], 14)]
@@ -784,7 +798,7 @@ fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 21
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("DebugMask", "", 20)]
 		typeParams: []
 		fields: [MakeField("x", "I64", [], 22)]
@@ -795,7 +809,7 @@ fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 31
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 29), MakeAttr("DebugSkip", "", 30)]
 		typeParams: []
 		baseType: ""
@@ -807,7 +821,7 @@ fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 41
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr1("Clone", "extra", "x", 40)]
 		typeParams: []
 		fields: [MakeField("x", "I64", [], 42)]
@@ -818,7 +832,7 @@ fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
 		modAlias: ""
 		file: "src/model.lin"
 		line: 51
-		vis: "pub"
+		vis: .Pub
 		attrs: [MakeAttr("Debug", "", 50), MakeAttr("Builder", "", 50)]
 		typeParams: []
 		fields: [MakeField("s", "String", [MakeAttr1("DebugMask", "bad", "x", 52)], 53), MakeField("n", "I64", [MakeAttr1("BuilderDefault", "bad", "1", 54)], 55)]
@@ -836,7 +850,7 @@ fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
 	var sawMaskArg = false
 	var sawDefaultArg = false
 	for d in res.1 {
-		t.Equal(d.severity, "error")
+		t.Equal(d.severity.ToString(), "error")
 		if d.message.Contains("unknown derive attribute '@drv.Bogus' on struct 'UnknownAttrStruct'") && d.line == 5 {
 			sawUnknown = true
 		}
@@ -868,6 +882,102 @@ fun TestUnknownAndMisplacedAttributeDiagnostics(t: ^testing.Test) {
 	t.Assert(sawDefaultArg, "expected unknown @BuilderDefault argument diagnostic")
 }
 
+@Test
+fun TestGen020EnumsOptionalAttrArgsAndStrictDiagnostics(t: ^testing.Test) {
+	// 0.20.0 AttrInfo.Arg -> ?String: absent named/out-of-range positional args yield .None
+	let emptyAttr = gen.AttrInfo{
+		name: "DebugMask"
+		modAlias: ""
+		line: 1
+		args: []
+	}
+	match emptyAttr.Arg("mask", 0) {
+		.None => {}
+		.Some(v) => t.Fail("expected .None for absent @DebugMask arg, got: " + v)
+	}
+	match emptyAttr.Arg("mask", 1) {
+		.None => {}
+		.Some(v) => t.Fail("expected .None for out-of-range positional arg, got: " + v)
+	}
+
+	// DiagnosticSeverity enum + legacy GenDiagnostic literal shape still compile.
+	let legacyDiag = gen.GenDiagnostic{
+		severity: .Error
+		file: "src/legacy.lin"
+		line: 1
+		message: "legacy"
+	}
+	t.Equal(legacyDiag.severity.ToString(), "error")
+
+	var snap = EmptySnapshot()
+	snap.structs.Push(gen.StructInfo{
+		name: "OptionalArgs"
+		modAlias: ""
+		file: "src/optional.lin"
+		line: 4
+		vis: .Pub
+		attrs: [MakeAttr("Debug", "", 1), MakeAttr("Clone", "", 1), MakeAttr("Builder", "", 1), MakeAttr("DeriveEq", "", 1)]
+		typeParams: []
+		fields: [MakeField("secret", "String", [MakeAttr("DebugMask", "", 5)], 6), MakeField("custom", "String", [MakeAttr1("DebugMask", "mask", "", 7)], 8), MakeField("name", "String", [MakeAttr1("BuilderDefault", "expr", "  \"bob\"  ", 9)], 10), MakeField("opt", "?I64", [], 11)]
+	})
+	let res = GenerateFromSnapshot(snap)
+	t.Equal(res.1.Len(), 0, "expected zero diagnostics for missing optional args using defaults")
+	let code = res.0
+	t.Assert(code.Contains("secret: \\\"***\\\""), "missing @DebugMask arg must fall back to ***: " + code)
+	t.Assert(code.Contains("custom: \\\"***\\\""), "empty @DebugMask arg must fall back to ***: " + code)
+	t.Assert(code.Contains(".None => \"bob\""), "BuilderDefault expression must be read via Option and trimmed: " + code)
+	t.Assert(code.Contains("__derive_clone_str(self.name)"), "String clone must use self-contained helper")
+	t.Assert(!code.Contains("import std.strings"), "generated module must not import std.strings (ISSUE-052)")
+	let out = GenerateOutput(snap)
+	t.Equal(out.files.Len(), 1, "valid snapshot emits derive.gen.lin")
+	t.Equal(out.diagnostics.Len(), 0)
+
+	// Missing/blank @BuilderDefault arg yields typed DiagnosticSeverity.Error diagnostics.
+	var badSnap = EmptySnapshot()
+	badSnap.structs.Push(gen.StructInfo{
+		name: "MissingDefault"
+		modAlias: ""
+		file: "src/bad_default.lin"
+		line: 20
+		vis: .Pub
+		attrs: [MakeAttr("Builder", "", 19)]
+		typeParams: []
+		fields: [MakeField("required", "String", [MakeAttr("BuilderDefault", "", 22)], 23), MakeField("blank", "String", [MakeAttr1("BuilderDefault", "expr", "   ", 24)], 25)]
+	})
+	let bad = GenerateFromSnapshot(badSnap)
+	t.Equal(bad.0, "", "no code should be emitted when BuilderDefault args are invalid")
+	t.Equal(bad.1.Len(), 2, "expected two BuilderDefault diagnostics")
+	for d in bad.1 {
+		t.Assert(d.severity == .Error)
+		t.Equal(d.severity.ToString(), "error")
+		t.Assert(d.message.Contains("@BuilderDefault on field 'MissingDefault.") && d.message.Contains("requires a non-empty Lin expression"), d.message)
+	}
+	let badOut = GenerateOutput(badSnap)
+	t.Equal(badOut.files.Len(), 0, "error diagnostics must suppress generated file")
+	t.Equal(badOut.diagnostics.Len(), 2)
+	for d in badOut.diagnostics {
+		t.Assert(d.severity == .Error)
+	}
+
+	// Structured 0.20.0 GenError mapping + strict JSON rejection (empty, duplicate key, schema).
+	match GenerateFromJson("") {
+		.Ok(_) => t.Fail("expected empty snapshot error")
+		.Err(e) => t.Assert(e.Contains("empty semantic snapshot"), e)
+	}
+	match GenerateFromJson("   ") {
+		.Ok(_) => t.Fail("expected whitespace snapshot error")
+		.Err(e) => t.Assert(e.Contains("empty semantic snapshot"), e)
+	}
+	match GenerateFromJson("{\"schemaVersion\":2}") {
+		.Ok(_) => t.Fail("expected unsupported schema error")
+		.Err(e) => t.Assert(e.Contains("unsupported semantic snapshot schemaVersion: 2"), e)
+	}
+	match GenerateFromJson("{\"schemaVersion\":1,\"schemaVersion\":1,\"modules\":[],\"structs\":[],\"enums\":[],\"functions\":[]}") {
+		.Ok(_) => t.Fail("duplicate JSON keys must be rejected by 0.20.0 JsonValue.Parse")
+		.Err(e) => t.Assert(e.Contains("invalid semantic snapshot JSON"), e)
+	}
+}
+
 @Bench
 fun BenchGenerateDeriveSnapshot(b: ^testing.Bench) {
 	var snap = EmptySnapshot()
@@ -878,7 +988,7 @@ fun BenchGenerateDeriveSnapshot(b: ^testing.Bench) {
 			modAlias: ""
 			file: "src/model.lin"
 			line: 10 + fi
-			vis: "pub"
+			vis: .Pub
 			attrs: [MakeAttr("Debug", "", 1), MakeAttr("Clone", "", 1), MakeAttr("Builder", "", 1), MakeAttr("DeriveEq", "", 1)]
 			typeParams: []
 			fields: [MakeField("id", "I64", [], 12), MakeField("name", "String", [], 13), MakeField("secret", "String", [MakeAttr("DebugMask", "", 14)], 15), MakeField("tags", "List[String]", [], 16), MakeField("scores", "Map[String,I64]", [], 17), MakeField("note", "?String", [], 18)]
