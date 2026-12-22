@@ -35,6 +35,11 @@ enum AnnotatedSampleEnum {
 fun FindLocalLinBinary() -> String {
 	let envBin = os.Env("LIN_BIN")
 	if envBin.Len() > 0 && fs.Exists(envBin) { return envBin }
+	if BuildTarget.OS == .Windows {
+		if fs.Exists("./lin/.lin/bin/lin.exe") { return "./lin/.lin/bin/lin.exe" }
+		if fs.Exists("../lin/.lin/bin/lin.exe") { return "../lin/.lin/bin/lin.exe" }
+		return ""
+	}
 	if fs.Exists("./lin/.lin/bin/lin") { return "./lin/.lin/bin/lin" }
 	if fs.Exists("../lin/.lin/bin/lin") { return "../lin/.lin/bin/lin" }
 	""
