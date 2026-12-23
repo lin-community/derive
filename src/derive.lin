@@ -303,7 +303,7 @@ def DeriveEngine {
 	fun NextTemp(var self, prefix: String) -> String {
 		let id = self.tempCounter
 		self.tempCounter += 1
-		"__" + prefix + "_" + I64ToString(id)
+		"__" + prefix + "_" + id.ToString()
 	}
 
 	fun AddError(var self, file: String, line: I64, msg: String) {
@@ -517,7 +517,7 @@ def DeriveEngine {
 					if ti > 0 {
 						self.body.Line(sbVar + ".Append(\", \")")
 					}
-					self.EmitDebugValue(sbVar, tupVar + "." + I64ToString(ti), elems[ti])
+					self.EmitDebugValue(sbVar, tupVar + "." + ti.ToString(), elems[ti])
 					ti += 1
 				}
 				self.body.Line(sbVar + ".Append(\")\")")
@@ -778,7 +778,7 @@ def DeriveEngine {
 				var ti = 0
 				for ti < elemsDisp.Len() {
 					let elLin = if ti < elemsLin.Len() { elemsLin[ti] } else { elemsDisp[ti] }
-					clonedParts.Push(self.EmitCloneExpr(srcVar + "." + I64ToString(ti), elemsDisp[ti], elLin))
+					clonedParts.Push(self.EmitCloneExpr(srcVar + "." + ti.ToString(), elemsDisp[ti], elLin))
 					ti += 1
 				}
 				".(" + JoinStrings(clonedParts, ", ") + ")"
@@ -986,7 +986,7 @@ def DeriveEngine {
 				self.body.Line("let " + tb + " = " + rhs)
 				var ti = 0
 				for ti < elems.Len() {
-					let suffix = "." + I64ToString(ti)
+					let suffix = "." + ti.ToString()
 					self.EmitNotEqualReturn(ta + suffix, tb + suffix, elems[ti])
 					ti += 1
 				}

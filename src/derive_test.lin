@@ -998,7 +998,7 @@ fun BenchGenerateDeriveSnapshot(b: ^testing.Bench) {
 	var fi = 0
 	for fi < 12 {
 		snap.structs.Push(gen.StructInfo{
-			name: "BenchModel" + I64ToString(fi)
+			name: "BenchModel" + fi.ToString()
 			modAlias: ""
 			file: "src/model.lin"
 			line: 10 + fi
