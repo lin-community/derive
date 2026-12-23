@@ -8,3 +8,4 @@ description_zh = "基于 std.gen 的纯 Lin 派生代码生成器，支持 @Debu
 license = "Apache-2.0"
 
 [dependencies]
+gen_kit = { pkg = "lin-community/gen-kit", version = ">=0.1.0" }
