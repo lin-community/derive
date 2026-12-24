@@ -1,0 +1,286 @@
+//! `@Debug` value formatting and `DebugString(self) -> String` code generation for `derive`.
+
+import std.gen
+import gen_kit
+import derive.type_parser
+import derive.engine
+
+const DEFAULT_DEBUG_MASK: String = "***"
+
+pub fun EmitDebugValue(var eng: engine.DeriveEngine, sbVar: String, expr: String, spec: ^type_parser.TypeSpec) {
+	match *spec {
+		.PrimInt(tn) => {
+			if tn == "I64" {
+				eng.body.Line(sbVar + ".AppendI64(" + expr + ")")
+			} else {
+				eng.body.Line(sbVar + ".AppendI64((" + expr + ") as I64)")
+			}
+		}
+		.PrimUint(tn) => {
+			if tn == "U64" {
+				eng.body.Line(sbVar + ".AppendU64(" + expr + ")")
+			} else {
+				eng.body.Line(sbVar + ".AppendU64((" + expr + ") as U64)")
+			}
+		}
+		.PrimFloat(tn) => {
+			if tn == "F64" {
+				eng.body.Line(sbVar + ".AppendF64(" + expr + ")")
+			} else {
+				eng.body.Line(sbVar + ".AppendF64((" + expr + ") as F64)")
+			}
+		}
+		.PrimBool => {
+			eng.body.Line(sbVar + ".AppendBool(" + expr + ")")
+		}
+		.PrimChar => {
+			eng.needsQuoteChar = true
+			eng.body.Line(sbVar + ".Append(__derive_quote_char(" + expr + "))")
+		}
+		.PrimString => {
+			eng.needsQuoteStr = true
+			eng.body.Line(sbVar + ".Append(__derive_quote_str(" + expr + "))")
+		}
+		.PrimUnit => {
+			eng.body.Line(sbVar + ".Append(\"()\")")
+		}
+		.Optional(inner) => {
+			let someVar = eng.NextTemp("opt")
+			eng.body.Line("match " + expr + " {")
+			eng.body.Indent()
+			eng.body.Line(".Some(" + someVar + ") => {")
+			eng.body.Indent()
+			eng.body.Line(sbVar + ".Append(\".Some(\")")
+			EmitDebugValue(var eng, sbVar, someVar, inner)
+			eng.body.Line(sbVar + ".Append(\")\")")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line(".None => " + sbVar + ".Append(\".None\")")
+			eng.body.Dedent()
+			eng.body.Line("}")
+		}
+		.ResultType(okSpec, errSpec) => {
+			let okVar = eng.NextTemp("ok")
+			let errVar = eng.NextTemp("err")
+			eng.body.Line("match " + expr + " {")
+			eng.body.Indent()
+			eng.body.Line(".Ok(" + okVar + ") => {")
+			eng.body.Indent()
+			eng.body.Line(sbVar + ".Append(\".Ok(\")")
+			EmitDebugValue(var eng, sbVar, okVar, okSpec)
+			eng.body.Line(sbVar + ".Append(\")\")")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line(".Err(" + errVar + ") => {")
+			eng.body.Indent()
+			eng.body.Line(sbVar + ".Append(\".Err(\")")
+			EmitDebugValue(var eng, sbVar, errVar, errSpec)
+			eng.body.Line(sbVar + ".Append(\")\")")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Dedent()
+			eng.body.Line("}")
+		}
+		.ListType(inner) => {
+			let listVar = eng.NextTemp("list")
+			let idxVar = eng.NextTemp("idx")
+			eng.body.Line("let " + listVar + " = " + expr)
+			eng.body.Line(sbVar + ".Append(\"[\")")
+			eng.body.Line("var " + idxVar + " = 0")
+			eng.body.Line("for " + idxVar + " < " + listVar + ".Len() {")
+			eng.body.Indent()
+			eng.body.Line("if " + idxVar + " > 0 {")
+			eng.body.Indent()
+			eng.body.Line(sbVar + ".Append(\", \")")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			EmitDebugValue(var eng, sbVar, listVar + "[" + idxVar + "]", inner)
+			eng.body.Line(idxVar + " += 1")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line(sbVar + ".Append(\"]\")")
+		}
+		.SliceType(inner) => {
+			EmitDebugIndexedSeq(var eng, sbVar, expr, inner)
+		}
+		.ArrayType(inner, _) => {
+			EmitDebugIndexedSeq(var eng, sbVar, expr, inner)
+		}
+		.SetType(_) => {
+			let setVar = eng.NextTemp("set")
+			eng.body.Line("let " + setVar + " = " + expr)
+			eng.body.Line(sbVar + ".Append(\"Set(len=\")")
+			eng.body.Line(sbVar + ".AppendI64(" + setVar + ".Len())")
+			eng.body.Line(sbVar + ".Append(\")\")")
+		}
+		.MapType(kSpec, vSpec) => {
+			let mapVar = eng.NextTemp("map")
+			let keysVar = eng.NextTemp("keys")
+			let kiVar = eng.NextTemp("ki")
+			let kVar = eng.NextTemp("k")
+			let vVar = eng.NextTemp("v")
+			eng.body.Line("let " + mapVar + " = " + expr)
+			eng.body.Line("if " + mapVar + ".Len() == 0 {")
+			eng.body.Indent()
+			eng.body.Line(sbVar + ".Append(\"[:]\")")
+			eng.body.Dedent()
+			eng.body.Line("} else {")
+			eng.body.Indent()
+			eng.body.Line(sbVar + ".Append(\"[\")")
+			if type_parser.IsSortableKeySpec(kSpec) {
+				eng.body.Line("var " + keysVar + " = " + mapVar + ".Keys()")
+				eng.body.Line(keysVar + ".Sort()")
+			} else {
+				eng.body.Line("let " + keysVar + " = " + mapVar + ".Keys()")
+			}
+			eng.body.Line("var " + kiVar + " = 0")
+			eng.body.Line("for " + kiVar + " < " + keysVar + ".Len() {")
+			eng.body.Indent()
+			eng.body.Line("if " + kiVar + " > 0 {")
+			eng.body.Indent()
+			eng.body.Line(sbVar + ".Append(\", \")")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line("let " + kVar + " = " + keysVar + "[" + kiVar + "]")
+			EmitDebugValue(var eng, sbVar, kVar, kSpec)
+			eng.body.Line(sbVar + ".Append(\": \")")
+			eng.body.Line("if let .Some(" + vVar + ") = " + mapVar + ".Get(" + kVar + ") {")
+			eng.body.Indent()
+			EmitDebugValue(var eng, sbVar, vVar, vSpec)
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line(kiVar + " += 1")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line(sbVar + ".Append(\"]\")")
+			eng.body.Dedent()
+			eng.body.Line("}")
+		}
+		.TupleType(elems) => {
+			let tupVar = eng.NextTemp("tup")
+			eng.body.Line("let " + tupVar + " = " + expr)
+			eng.body.Line(sbVar + ".Append(\".(\")")
+			var ti = 0
+			for ti < elems.Len() {
+				if ti > 0 {
+					eng.body.Line(sbVar + ".Append(\", \")")
+				}
+				EmitDebugValue(var eng, sbVar, tupVar + "." + ti.ToString(), elems[ti])
+				ti += 1
+			}
+			eng.body.Line(sbVar + ".Append(\")\")")
+		}
+		.Named(_) => {
+			eng.body.Line(sbVar + ".Append((" + expr + ").DebugString())")
+		}
+	}
+}
+
+fun EmitDebugIndexedSeq(var eng: engine.DeriveEngine, sbVar: String, expr: String, inner: ^type_parser.TypeSpec) {
+	let seqVar = eng.NextTemp("seq")
+	let idxVar = eng.NextTemp("idx")
+	let elVar = eng.NextTemp("el")
+	eng.body.Line("let " + seqVar + " = " + expr)
+	eng.body.Line(sbVar + ".Append(\"[\")")
+	eng.body.Line("var " + idxVar + " = 0")
+	eng.body.Line("for " + idxVar + " < " + seqVar + ".Len() {")
+	eng.body.Indent()
+	eng.body.Line("if " + idxVar + " > 0 {")
+	eng.body.Indent()
+	eng.body.Line(sbVar + ".Append(\", \")")
+	eng.body.Dedent()
+	eng.body.Line("}")
+	eng.body.Line("if let .Some(" + elVar + ") = " + seqVar + ".Get(" + idxVar + ") {")
+	eng.body.Indent()
+	EmitDebugValue(var eng, sbVar, elVar, inner)
+	eng.body.Dedent()
+	eng.body.Line("}")
+	eng.body.Line(idxVar + " += 1")
+	eng.body.Dedent()
+	eng.body.Line("}")
+	eng.body.Line(sbVar + ".Append(\"]\")")
+}
+
+pub fun EmitStructDebugMethod(var eng: engine.DeriveEngine, st: gen.StructInfo) {
+	eng.body.Line("pub fun DebugString(self) -> String {")
+	eng.body.Indent()
+	let visibleIndices: List[I64] = []
+	var fi = 0
+	for fi < st.fields.Len() {
+		if !eng.HasAttr(st.fields[fi].attrs, "DebugSkip") {
+			visibleIndices.Push(fi)
+		}
+		fi += 1
+	}
+	if visibleIndices.Len() == 0 {
+		eng.body.Line(gen_kit.QuoteLinString(st.name + "{}"))
+	} else {
+		eng.body.Line("let sb = StringBuilder.New()")
+		eng.body.Line("sb.Append(" + gen_kit.QuoteLinString(st.name + "{ ") + ")")
+		var vi = 0
+		for vi < visibleIndices.Len() {
+			let fld = st.fields[visibleIndices[vi]]
+			let prefix = if vi == 0 { fld.name + ": " } else { ", " + fld.name + ": " }
+			if let .Some(maskAttr) = eng.GetAttr(fld.attrs, "DebugMask") {
+				let rawMask = match maskAttr.Arg("mask", 0) {
+					.Some(v) => v
+					.None => ""
+				}
+				let maskVal = if rawMask.Len() > 0 { rawMask } else { DEFAULT_DEBUG_MASK }
+				eng.body.LineParts(["sb.Append(", gen_kit.QuoteLinString(prefix + gen_kit.QuoteLinString(maskVal)), ")"])
+			} else {
+				eng.body.LineParts(["sb.Append(", gen_kit.QuoteLinString(prefix), ")"])
+				let spec = type_parser.EffectiveFieldDispatchSpec(fld)
+				EmitDebugValue(var eng, "sb", "self." + fld.name, spec)
+			}
+			vi += 1
+		}
+		eng.body.Line("sb.Append(\" }\")")
+		eng.body.Line("sb.Build()")
+	}
+	eng.body.Dedent()
+	eng.body.Line("}")
+}
+
+pub fun EmitEnumDebugMethod(var eng: engine.DeriveEngine, en: gen.EnumInfo) {
+	eng.body.Line("pub fun DebugString(self) -> String {")
+	eng.body.Indent()
+	if en.variants.Len() == 0 {
+		eng.body.Line(gen_kit.QuoteLinString(en.name))
+	} else {
+		eng.body.Line("match self {")
+		eng.body.Indent()
+		for vr in en.variants {
+			if vr.payloadTypes.Len() == 0 {
+				eng.body.Line("." + vr.name + " => " + gen_kit.QuoteLinString(en.name + "." + vr.name))
+			} else {
+				let patVars: List[String] = []
+				var pi = 0
+				for pi < vr.payloadTypes.Len() {
+					patVars.Push(eng.NextTemp("p"))
+					pi += 1
+				}
+				eng.body.Line("." + vr.name + "(" + engine.JoinStrings(patVars, ", ") + ") => {")
+				eng.body.Indent()
+				eng.body.Line("let sb = StringBuilder.New()")
+				eng.body.Line("sb.Append(" + gen_kit.QuoteLinString(en.name + "." + vr.name + "(") + ")")
+				var pj = 0
+				for pj < vr.payloadTypes.Len() {
+					if pj > 0 {
+						eng.body.Line("sb.Append(\", \")")
+					}
+					EmitDebugValue(var eng, "sb", patVars[pj], type_parser.ParseTypeSpec(vr.payloadTypes[pj]))
+					pj += 1
+				}
+				eng.body.Line("sb.Append(\")\")")
+				eng.body.Line("sb.Build()")
+				eng.body.Dedent()
+				eng.body.Line("}")
+			}
+		}
+		eng.body.Dedent()
+		eng.body.Line("}")
+	}
+	eng.body.Dedent()
+	eng.body.Line("}")
+}

@@ -1,0 +1,108 @@
+//! `@Builder` struct and fluent/mutable builder method code generation for `derive`.
+
+import std.gen
+import std.strings
+import gen_kit
+import derive.type_parser
+import derive.engine
+
+pub fun EmitStructBuilder(var eng: engine.DeriveEngine, st: gen.StructInfo) {
+	let builderName = st.name + "Builder"
+	eng.body.Blank()
+	if st.fields.Len() == 0 {
+		eng.body.Line("pub struct " + builderName + " {}")
+	} else {
+		eng.body.Line("pub struct " + builderName + " {")
+		eng.body.Indent()
+		for fld in st.fields {
+			let linT = type_parser.EffectiveFieldLinType(fld)
+			eng.body.Line("__" + fld.name + ": Option[" + linT + "] = .None")
+		}
+		eng.body.Dedent()
+		eng.body.Line("}")
+	}
+
+	eng.body.Blank()
+	eng.body.Line("def " + builderName + " {")
+	eng.body.Indent()
+
+	// New() -> <Type>Builder
+	eng.body.Line("pub fun New() -> " + builderName + " {")
+	eng.body.Indent()
+	eng.body.Line(builderName + "{}")
+	eng.body.Dedent()
+	eng.body.Line("}")
+
+	// Set<PascalField> & With<PascalField>
+	for fld in st.fields {
+		let pascal = engine.FieldToPascalCase(fld.name)
+		let linT = type_parser.EffectiveFieldLinType(fld)
+		let slot = "__" + fld.name
+
+		eng.body.Blank()
+		eng.body.Line("pub fun Set" + pascal + "(var self, val: " + linT + ") {")
+		eng.body.Indent()
+		eng.body.Line("self." + slot + " = .Some(val)")
+		eng.body.Dedent()
+		eng.body.Line("}")
+
+		eng.body.Blank()
+		eng.body.Line("pub fun With" + pascal + "(self, val: " + linT + ") -> " + builderName + " {")
+		eng.body.Indent()
+		eng.body.Line("var next = self")
+		eng.body.Line("next." + slot + " = .Some(val)")
+		eng.body.Line("next")
+		eng.body.Dedent()
+		eng.body.Line("}")
+	}
+
+	// Build(self) -> <Type> ! String
+	eng.body.Blank()
+	eng.body.Line("pub fun Build(self) -> " + st.name + " ! String {")
+	eng.body.Indent()
+	if st.fields.Len() == 0 {
+		eng.body.Line(".Ok(" + st.name + "{})")
+	} else {
+		let valVars: List[String] = []
+		for fld in st.fields {
+			let linT = type_parser.EffectiveFieldLinType(fld)
+			let dispSpec = type_parser.EffectiveFieldDispatchSpec(fld)
+			let slot = "__" + fld.name
+			let valVar = eng.NextTemp("bld_" + fld.name)
+			valVars.Push(valVar)
+
+			eng.body.Line("let " + valVar + ": " + linT + " = match self." + slot + " {")
+			eng.body.Indent()
+			eng.body.Line(".Some(__v) => __v")
+			if let .Some(defAttr) = eng.GetAttr(fld.attrs, "BuilderDefault") {
+				let defExpr = match defAttr.Arg("expr", 0) {
+					.Some(v) => v.Trim()
+					.None => ""
+				}
+				eng.body.Line(".None => " + defExpr)
+			} else if type_parser.IsOptionalSpec(dispSpec) {
+				eng.body.Line(".None => .None")
+			} else {
+				let errMsg = gen_kit.QuoteLinString(builderName + ".Build: missing required field '" + fld.name + "'")
+				eng.body.Line(".None => return .Err(" + errMsg + ")")
+			}
+			eng.body.Dedent()
+			eng.body.Line("}")
+		}
+
+		eng.body.Line(".Ok(" + st.name + "{")
+		eng.body.Indent()
+		var fi = 0
+		for fi < st.fields.Len() {
+			eng.body.Line(st.fields[fi].name + ": " + valVars[fi])
+			fi += 1
+		}
+		eng.body.Dedent()
+		eng.body.Line("})")
+	}
+	eng.body.Dedent()
+	eng.body.Line("}")
+
+	eng.body.Dedent()
+	eng.body.Line("}")
+}

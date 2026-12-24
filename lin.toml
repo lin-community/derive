@@ -1,6 +1,6 @@
 [package]
 name = "derive"
-version = "0.1.6"
+version = "0.1.7"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin std.gen source generator for @Debug, @Clone, @Builder, and @Eq struct and enum derivations."

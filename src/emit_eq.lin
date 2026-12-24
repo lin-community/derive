@@ -1,0 +1,274 @@
+//! `@DeriveEq` / `@Equals` deep structural equality and `Eq` trait code generation for `derive`.
+
+import std.gen
+import derive.type_parser
+import derive.engine
+
+pub fun EmitNotEqualReturn(var eng: engine.DeriveEngine, lhs: String, rhs: String, spec: ^type_parser.TypeSpec) {
+	match *spec {
+		.PrimInt(_) => EmitSimpleNeqCheck(var eng, lhs, rhs)
+		.PrimUint(_) => EmitSimpleNeqCheck(var eng, lhs, rhs)
+		.PrimFloat(_) => EmitSimpleNeqCheck(var eng, lhs, rhs)
+		.PrimBool => EmitSimpleNeqCheck(var eng, lhs, rhs)
+		.PrimChar => EmitSimpleNeqCheck(var eng, lhs, rhs)
+		.PrimString => EmitSimpleNeqCheck(var eng, lhs, rhs)
+		.PrimUnit => {}
+		.Optional(inner) => {
+			let sa = eng.NextTemp("eq_sa")
+			let sb = eng.NextTemp("eq_sb")
+			eng.body.Line("match " + lhs + " {")
+			eng.body.Indent()
+			eng.body.Line(".Some(" + sa + ") => match " + rhs + " {")
+			eng.body.Indent()
+			eng.body.Line(".Some(" + sb + ") => {")
+			eng.body.Indent()
+			EmitNotEqualReturn(var eng, sa, sb, inner)
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line(".None => return false")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line(".None => match " + rhs + " {")
+			eng.body.Indent()
+			eng.body.Line(".Some(_) => return false")
+			eng.body.Line(".None => {}")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Dedent()
+			eng.body.Line("}")
+		}
+		.ResultType(okSpec, errSpec) => {
+			let oa = eng.NextTemp("eq_oa")
+			let ob = eng.NextTemp("eq_ob")
+			let ea = eng.NextTemp("eq_ea")
+			let eb = eng.NextTemp("eq_eb")
+			eng.body.Line("match " + lhs + " {")
+			eng.body.Indent()
+			eng.body.Line(".Ok(" + oa + ") => match " + rhs + " {")
+			eng.body.Indent()
+			eng.body.Line(".Ok(" + ob + ") => {")
+			eng.body.Indent()
+			EmitNotEqualReturn(var eng, oa, ob, okSpec)
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line(".Err(_) => return false")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line(".Err(" + ea + ") => match " + rhs + " {")
+			eng.body.Indent()
+			eng.body.Line(".Ok(_) => return false")
+			eng.body.Line(".Err(" + eb + ") => {")
+			eng.body.Indent()
+			EmitNotEqualReturn(var eng, ea, eb, errSpec)
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Dedent()
+			eng.body.Line("}")
+		}
+		.ListType(inner) => {
+			let la = eng.NextTemp("eq_la")
+			let lb = eng.NextTemp("eq_lb")
+			let idx = eng.NextTemp("eq_li")
+			eng.body.Line("let " + la + " = " + lhs)
+			eng.body.Line("let " + lb + " = " + rhs)
+			eng.body.Line("if " + la + ".Len() != " + lb + ".Len() {")
+			eng.body.Indent()
+			eng.body.Line("return false")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line("var " + idx + " = 0")
+			eng.body.Line("for " + idx + " < " + la + ".Len() {")
+			eng.body.Indent()
+			EmitNotEqualReturn(var eng, la + "[" + idx + "]", lb + "[" + idx + "]", inner)
+			eng.body.Line(idx + " += 1")
+			eng.body.Dedent()
+			eng.body.Line("}")
+		}
+		.SliceType(inner) => {
+			EmitIndexedSeqNotEqualReturn(var eng, lhs, rhs, inner)
+		}
+		.ArrayType(inner, _) => {
+			EmitIndexedSeqNotEqualReturn(var eng, lhs, rhs, inner)
+		}
+		.MapType(_, vSpec) => {
+			let ma = eng.NextTemp("eq_ma")
+			let mb = eng.NextTemp("eq_mb")
+			let mk = eng.NextTemp("eq_mk")
+			let mva = eng.NextTemp("eq_mva")
+			let mvb = eng.NextTemp("eq_mvb")
+			eng.body.Line("let " + ma + " = " + lhs)
+			eng.body.Line("let " + mb + " = " + rhs)
+			eng.body.Line("if " + ma + ".Len() != " + mb + ".Len() {")
+			eng.body.Indent()
+			eng.body.Line("return false")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line("for " + mk + ", " + mva + " in " + ma + " {")
+			eng.body.Indent()
+			eng.body.Line("if !" + mb + ".Has(" + mk + ") {")
+			eng.body.Indent()
+			eng.body.Line("return false")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line("if let .Some(" + mvb + ") = " + mb + ".Get(" + mk + ") {")
+			eng.body.Indent()
+			EmitNotEqualReturn(var eng, mva, mvb, vSpec)
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Dedent()
+			eng.body.Line("}")
+		}
+		.TupleType(elems) => {
+			let ta = eng.NextTemp("eq_ta")
+			let tb = eng.NextTemp("eq_tb")
+			eng.body.Line("let " + ta + " = " + lhs)
+			eng.body.Line("let " + tb + " = " + rhs)
+			var ti = 0
+			for ti < elems.Len() {
+				let suffix = "." + ti.ToString()
+				EmitNotEqualReturn(var eng, ta + suffix, tb + suffix, elems[ti])
+				ti += 1
+			}
+		}
+		.SetType(_) => {
+			EmitSimpleNeqCheck(var eng, lhs, rhs)
+		}
+		.Named(typeName) => {
+			if eng.ShouldCallEqualsOnNamed(typeName) {
+				eng.body.Line("if !(" + lhs + ").Equals(" + rhs + ") {")
+				eng.body.Indent()
+				eng.body.Line("return false")
+				eng.body.Dedent()
+				eng.body.Line("}")
+			} else {
+				EmitSimpleNeqCheck(var eng, lhs, rhs)
+			}
+		}
+	}
+}
+
+fun EmitSimpleNeqCheck(var eng: engine.DeriveEngine, lhs: String, rhs: String) {
+	eng.body.Line("if " + lhs + " != " + rhs + " {")
+	eng.body.Indent()
+	eng.body.Line("return false")
+	eng.body.Dedent()
+	eng.body.Line("}")
+}
+
+fun EmitIndexedSeqNotEqualReturn(var eng: engine.DeriveEngine, lhs: String, rhs: String, inner: ^type_parser.TypeSpec) {
+	let sa = eng.NextTemp("eq_sa")
+	let sb = eng.NextTemp("eq_sb")
+	let idx = eng.NextTemp("eq_si")
+	let ela = eng.NextTemp("eq_ela")
+	let elb = eng.NextTemp("eq_elb")
+	eng.body.Line("let " + sa + " = " + lhs)
+	eng.body.Line("let " + sb + " = " + rhs)
+	eng.body.Line("if " + sa + ".Len() != " + sb + ".Len() {")
+	eng.body.Indent()
+	eng.body.Line("return false")
+	eng.body.Dedent()
+	eng.body.Line("}")
+	eng.body.Line("var " + idx + " = 0")
+	eng.body.Line("for " + idx + " < " + sa + ".Len() {")
+	eng.body.Indent()
+	eng.body.Line("if let .Some(" + ela + ") = " + sa + ".Get(" + idx + ") {")
+	eng.body.Indent()
+	eng.body.Line("if let .Some(" + elb + ") = " + sb + ".Get(" + idx + ") {")
+	eng.body.Indent()
+	EmitNotEqualReturn(var eng, ela, elb, inner)
+	eng.body.Dedent()
+	eng.body.Line("}")
+	eng.body.Dedent()
+	eng.body.Line("}")
+	eng.body.Line(idx + " += 1")
+	eng.body.Dedent()
+	eng.body.Line("}")
+}
+
+pub fun EmitStructEqualsMethod(var eng: engine.DeriveEngine, st: gen.StructInfo) {
+	eng.body.Line("pub fun Equals(self, other: " + st.name + ") -> Bool {")
+	eng.body.Indent()
+	if st.fields.Len() == 0 {
+		eng.body.Line("_ = other")
+		eng.body.Line("true")
+	} else {
+		for fld in st.fields {
+			let spec = type_parser.EffectiveFieldDispatchSpec(fld)
+			EmitNotEqualReturn(var eng, "self." + fld.name, "other." + fld.name, spec)
+		}
+		eng.body.Line("true")
+	}
+	eng.body.Dedent()
+	eng.body.Line("}")
+}
+
+pub fun EmitEnumEqualsMethod(var eng: engine.DeriveEngine, en: gen.EnumInfo) {
+	eng.body.Line("pub fun Equals(self, other: " + en.name + ") -> Bool {")
+	eng.body.Indent()
+	if en.variants.Len() == 0 {
+		eng.body.Line("_ = other")
+		eng.body.Line("true")
+	} else {
+		let hasOtherVariants = en.variants.Len() > 1
+		eng.body.Line("match self {")
+		eng.body.Indent()
+		for vr in en.variants {
+			if vr.payloadTypes.Len() == 0 {
+				eng.body.Line("." + vr.name + " => match other {")
+				eng.body.Indent()
+				eng.body.Line("." + vr.name + " => true")
+				if hasOtherVariants {
+					eng.body.Line("_ => false")
+				}
+				eng.body.Dedent()
+				eng.body.Line("}")
+			} else {
+				let aVars: List[String] = []
+				let bVars: List[String] = []
+				var pi = 0
+				for pi < vr.payloadTypes.Len() {
+					aVars.Push(eng.NextTemp("ea"))
+					bVars.Push(eng.NextTemp("eb"))
+					pi += 1
+				}
+				eng.body.Line("." + vr.name + "(" + engine.JoinStrings(aVars, ", ") + ") => match other {")
+				eng.body.Indent()
+				eng.body.Line("." + vr.name + "(" + engine.JoinStrings(bVars, ", ") + ") => {")
+				eng.body.Indent()
+				var pj = 0
+				for pj < vr.payloadTypes.Len() {
+					EmitNotEqualReturn(var eng, aVars[pj], bVars[pj], type_parser.ParseTypeSpec(vr.payloadTypes[pj]))
+					pj += 1
+				}
+				eng.body.Line("true")
+				eng.body.Dedent()
+				eng.body.Line("}")
+				if hasOtherVariants {
+					eng.body.Line("_ => false")
+				}
+				eng.body.Dedent()
+				eng.body.Line("}")
+			}
+		}
+		eng.body.Dedent()
+		eng.body.Line("}")
+	}
+	eng.body.Dedent()
+	eng.body.Line("}")
+}
+
+pub fun EmitEqTraitImpl(var eng: engine.DeriveEngine, typeName: String) {
+	if eng.existingTraitImpls.Has("Eq:" + typeName) { return }
+	eng.body.Blank()
+	eng.body.Line("def " + typeName + ": Eq {")
+	eng.body.Indent()
+	eng.body.Line("pub fun Eq(self, other: " + typeName + ") -> Bool {")
+	eng.body.Indent()
+	eng.body.Line("self.Equals(other)")
+	eng.body.Dedent()
+	eng.body.Line("}")
+	eng.body.Dedent()
+	eng.body.Line("}")
+}

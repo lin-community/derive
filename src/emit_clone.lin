@@ -1,0 +1,228 @@
+//! `@Clone` deep-copy expression and `Clone(self) -> <Type>` code generation for `derive`.
+
+import std.gen
+import std.strings
+import derive.type_parser
+import derive.engine
+
+pub fun EmitCloneExpr(var eng: engine.DeriveEngine, expr: String, dispatchSpec: ^type_parser.TypeSpec, linTypeSpec: ^type_parser.TypeSpec) -> String {
+	match *dispatchSpec {
+		.PrimInt(_) => expr
+		.PrimUint(_) => expr
+		.PrimFloat(_) => expr
+		.PrimBool => expr
+		.PrimChar => expr
+		.PrimUnit => expr
+		.PrimString => {
+			eng.needsCloneStr = true
+			"__derive_clone_str(" + expr + ")"
+		}
+		.ListType(innerDisp) => {
+			let innerLin = match *linTypeSpec {
+				.ListType(il) => il
+				_ => innerDisp
+			}
+			let outVar = eng.NextTemp("cl_list")
+			let elVar = eng.NextTemp("cl_el")
+			eng.body.Line("let " + outVar + ": List[" + type_parser.TypeSpecToLin(innerLin) + "] = []")
+			eng.body.Line("for " + elVar + " in " + expr + " {")
+			eng.body.Indent()
+			let clonedEl = EmitCloneExpr(var eng, elVar, innerDisp, innerLin)
+			eng.body.Line(outVar + ".Push(" + clonedEl + ")")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			outVar
+		}
+		.MapType(kDisp, vDisp) => {
+			let kLin = match *linTypeSpec {
+				.MapType(kl, _) => kl
+				_ => kDisp
+			}
+			let vLin = match *linTypeSpec {
+				.MapType(_, vl) => vl
+				_ => vDisp
+			}
+			let outVar = eng.NextTemp("cl_map")
+			let kVar = eng.NextTemp("cl_k")
+			let vVar = eng.NextTemp("cl_v")
+			eng.body.Line("let " + outVar + ": Map[" + type_parser.TypeSpecToLin(kLin) + ", " + type_parser.TypeSpecToLin(vLin) + "] = [:]")
+			eng.body.Line("for " + kVar + ", " + vVar + " in " + expr + " {")
+			eng.body.Indent()
+			let clonedK = EmitCloneExpr(var eng, kVar, kDisp, kLin)
+			let clonedV = EmitCloneExpr(var eng, vVar, vDisp, vLin)
+			eng.body.Line(outVar + ".Set(" + clonedK + ", " + clonedV + ")")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			outVar
+		}
+		.Optional(innerDisp) => {
+			let innerLin = match *linTypeSpec {
+				.Optional(il) => il
+				_ => innerDisp
+			}
+			let outVar = eng.NextTemp("cl_opt")
+			let someVar = eng.NextTemp("cl_some")
+			let optLinStr = type_parser.TypeSpecToLin(box type_parser.TypeSpec.Optional(innerLin))
+			eng.body.Line("let " + outVar + ": " + optLinStr + " = match " + expr + " {")
+			eng.body.Indent()
+			eng.body.Line(".Some(" + someVar + ") => {")
+			eng.body.Indent()
+			let clonedSome = EmitCloneExpr(var eng, someVar, innerDisp, innerLin)
+			eng.body.Line(".Some(" + clonedSome + ")")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line(".None => .None")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			outVar
+		}
+		.ResultType(okDisp, errDisp) => {
+			let okLin = match *linTypeSpec {
+				.ResultType(ol, _) => ol
+				_ => okDisp
+			}
+			let errLin = match *linTypeSpec {
+				.ResultType(_, el) => el
+				_ => errDisp
+			}
+			let outVar = eng.NextTemp("cl_res")
+			let okVar = eng.NextTemp("cl_ok")
+			let errVar = eng.NextTemp("cl_err")
+			let resLinStr = type_parser.TypeSpecToLin(box type_parser.TypeSpec.ResultType(okLin, errLin))
+			eng.body.Line("let " + outVar + ": " + resLinStr + " = match " + expr + " {")
+			eng.body.Indent()
+			eng.body.Line(".Ok(" + okVar + ") => {")
+			eng.body.Indent()
+			let clonedOk = EmitCloneExpr(var eng, okVar, okDisp, okLin)
+			eng.body.Line(".Ok(" + clonedOk + ")")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line(".Err(" + errVar + ") => {")
+			eng.body.Indent()
+			let clonedErr = EmitCloneExpr(var eng, errVar, errDisp, errLin)
+			eng.body.Line(".Err(" + clonedErr + ")")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			outVar
+		}
+		.ArrayType(innerDisp, lenExpr) => {
+			let innerLin = match *linTypeSpec {
+				.ArrayType(il, _) => il
+				_ => innerDisp
+			}
+			let srcVar = eng.NextTemp("cl_arr_src")
+			let outVar = eng.NextTemp("cl_arr")
+			let idxVar = eng.NextTemp("cl_ai")
+			let elVar = eng.NextTemp("cl_ael")
+			let arrLinStr = "Array[" + type_parser.TypeSpecToLin(innerLin) + ", " + lenExpr + "]"
+			eng.body.Line("let " + srcVar + " = " + expr)
+			eng.body.Line("var " + outVar + " = " + arrLinStr + ".Zero()")
+			eng.body.Line("var " + idxVar + " = 0")
+			eng.body.Line("for " + idxVar + " < " + srcVar + ".Len() {")
+			eng.body.Indent()
+			eng.body.Line("if let .Some(" + elVar + ") = " + srcVar + ".Get(" + idxVar + ") {")
+			eng.body.Indent()
+			let clonedEl = EmitCloneExpr(var eng, elVar, innerDisp, innerLin)
+			eng.body.Line(outVar + ".Set(" + idxVar + ", " + clonedEl + ")")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			eng.body.Line(idxVar + " += 1")
+			eng.body.Dedent()
+			eng.body.Line("}")
+			outVar
+		}
+		.TupleType(elemsDisp) => {
+			let elemsLin = match *linTypeSpec {
+				.TupleType(el) => el
+				_ => elemsDisp
+			}
+			let srcVar = eng.NextTemp("cl_tup")
+			eng.body.Line("let " + srcVar + " = " + expr)
+			let clonedParts: List[String] = []
+			var ti = 0
+			for ti < elemsDisp.Len() {
+				let elLin = if ti < elemsLin.Len() { elemsLin[ti] } else { elemsDisp[ti] }
+				clonedParts.Push(EmitCloneExpr(var eng, srcVar + "." + ti.ToString(), elemsDisp[ti], elLin))
+				ti += 1
+			}
+			".(" + engine.JoinStrings(clonedParts, ", ") + ")"
+		}
+		.SliceType(_) => expr
+		.SetType(_) => expr
+		.Named(typeName) => {
+			if eng.ShouldCallCloneOnNamed(typeName) {
+				"(" + expr + ").Clone()"
+			} else {
+				expr
+			}
+		}
+	}
+}
+
+pub fun EmitStructCloneMethod(var eng: engine.DeriveEngine, st: gen.StructInfo) {
+	eng.body.Line("pub fun Clone(self) -> " + st.name + " {")
+	eng.body.Indent()
+	if st.fields.Len() == 0 {
+		eng.body.Line(st.name + "{}")
+	} else {
+		let fieldExprs: List[String] = []
+		for fld in st.fields {
+			let dispSpec = type_parser.EffectiveFieldDispatchSpec(fld)
+			let rawType = if fld.typ.Trim().Len() > 0 { fld.typ } else { fld.resolvedType }
+			let linSpec = type_parser.ParseTypeSpec(rawType)
+			fieldExprs.Push(EmitCloneExpr(var eng, "self." + fld.name, dispSpec, linSpec))
+		}
+		eng.body.Line(st.name + "{")
+		eng.body.Indent()
+		var fi = 0
+		for fi < st.fields.Len() {
+			eng.body.Line(st.fields[fi].name + ": " + fieldExprs[fi])
+			fi += 1
+		}
+		eng.body.Dedent()
+		eng.body.Line("}")
+	}
+	eng.body.Dedent()
+	eng.body.Line("}")
+}
+
+pub fun EmitEnumCloneMethod(var eng: engine.DeriveEngine, en: gen.EnumInfo) {
+	eng.body.Line("pub fun Clone(self) -> " + en.name + " {")
+	eng.body.Indent()
+	if en.variants.Len() == 0 {
+		eng.body.Line("self")
+	} else {
+		eng.body.Line("match self {")
+		eng.body.Indent()
+		for vr in en.variants {
+			if vr.payloadTypes.Len() == 0 {
+				eng.body.Line("." + vr.name + " => ." + vr.name)
+			} else {
+				let patVars: List[String] = []
+				var pi = 0
+				for pi < vr.payloadTypes.Len() {
+					patVars.Push(eng.NextTemp("p"))
+					pi += 1
+				}
+				eng.body.Line("." + vr.name + "(" + engine.JoinStrings(patVars, ", ") + ") => {")
+				eng.body.Indent()
+				let clonedArgs: List[String] = []
+				var pj = 0
+				for pj < vr.payloadTypes.Len() {
+					let pSpec = type_parser.ParseTypeSpec(vr.payloadTypes[pj])
+					clonedArgs.Push(EmitCloneExpr(var eng, patVars[pj], pSpec, pSpec))
+					pj += 1
+				}
+				eng.body.Line("." + vr.name + "(" + engine.JoinStrings(clonedArgs, ", ") + ")")
+				eng.body.Dedent()
+				eng.body.Line("}")
+			}
+		}
+		eng.body.Dedent()
+		eng.body.Line("}")
+	}
+	eng.body.Dedent()
+	eng.body.Line("}")
+}

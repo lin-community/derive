@@ -5,10 +5,13 @@ import std.io
 import std.os
 import std.strings
 import gen_kit
-import derive.type_parser
+import derive.engine
+import derive.emit_debug
+import derive.emit_clone
+import derive.emit_eq
+import derive.emit_builder
 
-// Named constants for codegen formatting and output filename.
-const DEFAULT_DEBUG_MASK: String = "***"
+// Named constant for generated output filename.
 const GENERATED_FILE_NAME: String = "derive.gen.lin"
 
 /// Derives `pub fun DebugString(self) -> String` on a `struct` or `enum`.
@@ -55,13 +58,7 @@ pub type CodeWriter = gen_kit.CodeWriter
 
 /// Converts a `camelCase` or `snake_case` field identifier into `PascalCase` (e.g. `user_id` -> `UserId`, `tlsCert` -> `TlsCert`).
 pub fun ToPascalCase(name: String) -> String {
-	gen_kit.ToPascalCaseWith(name, gen_kit.PascalOptions{
-		separators: "_"
-		lowercaseAcronyms: false
-		digitPrefix: ""
-		keywordSuffix: ""
-		fallback: ""
-	})
+	engine.FieldToPascalCase(name)
 }
 
 /// Quotes and escapes `s` as a valid double-quoted Lin string literal.
@@ -69,1447 +66,251 @@ pub fun QuoteLinString(s: String) -> String {
 	gen_kit.QuoteLinString(s)
 }
 
-// --- Derive Codegen Engine ---
+// --- Top-Level Validation & Dispatch ---
 
-struct DeriveEngine {
-	body: CodeWriter
-	diags: List[gen.GenDiagnostic]
-	tempCounter: I64
-	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-052
-	// Generated modules must not import std.strings (already loaded by root/deps): 0.20 sem-gen import reloading
-	// assigns a colliding alias (`strings__m1`) and breaks extension method resolution with SEM051.
-	needsCloneStr: Bool
-	needsQuoteStr: Bool
-	needsQuoteChar: Bool
-	deriveAliases: Set[String]
-	knownLocalTypes: Set[String]
-	cloneTypes: Set[String]
-	eqTypes: Set[String]
-	debugTypes: Set[String]
-	existingMethods: Set[String]
-	existingTraitImpls: Set[String]
+fun UnknownArgName(a: gen.AttrInfo, allowedName: String) -> String {
+	for arg in a.args {
+		if arg.name != "" && arg.name != allowedName { return arg.name }
+	}
+	""
 }
 
-def DeriveEngine {
-	fun New(snap: gen.Snapshot) -> DeriveEngine {
-		let aliases: Set[String] = []
-		aliases.Add("derive")
-		for m in snap.modules {
-			for imp in m.imports {
-				if imp.path == "derive" || imp.path.EndsWith("/derive") {
-					if imp.alias != "" {
-						aliases.Add(imp.alias)
-					}
-				}
-			}
-		}
-
-		let knownLocal: Set[String] = []
-		let cloneSet: Set[String] = []
-		let eqSet: Set[String] = []
-		let debugSet: Set[String] = []
-		let methodSet: Set[String] = []
-		let traitSet: Set[String] = []
-
-		for fn in snap.functions {
-			if fn.modAlias == "" && fn.owner != "" {
-				methodSet.Add(fn.owner + "." + fn.name)
-				if fn.traitName != "" {
-					traitSet.Add(fn.traitName + ":" + fn.owner)
-				}
-				if fn.name == "Clone" {
-					cloneSet.Add(fn.owner)
-				}
-				if fn.name == "Equals" {
-					eqSet.Add(fn.owner)
-				}
-				if fn.name == "DebugString" {
-					debugSet.Add(fn.owner)
-				}
-			}
-		}
-
-		for st in snap.structs {
-			if st.modAlias == "" {
-				knownLocal.Add(st.name)
-				if AttrListHas(st.attrs, "Clone", aliases) {
-					cloneSet.Add(st.name)
-				}
-				if AttrListHasEq(st.attrs, aliases) {
-					eqSet.Add(st.name)
-				}
-				if AttrListHas(st.attrs, "Debug", aliases) {
-					debugSet.Add(st.name)
-				}
-			}
-		}
-
-		for en in snap.enums {
-			if en.modAlias == "" {
-				knownLocal.Add(en.name)
-				if AttrListHas(en.attrs, "Clone", aliases) {
-					cloneSet.Add(en.name)
-				}
-				if AttrListHasEq(en.attrs, aliases) {
-					eqSet.Add(en.name)
-				}
-				if AttrListHas(en.attrs, "Debug", aliases) {
-					debugSet.Add(en.name)
-				}
-			}
-		}
-
-		DeriveEngine{
-			body: gen_kit.CodeWriter.New()
-			diags: []
-			tempCounter: 0
-			needsCloneStr: false
-			needsQuoteStr: false
-			needsQuoteChar: false
-			deriveAliases: aliases
-			knownLocalTypes: knownLocal
-			cloneTypes: cloneSet
-			eqTypes: eqSet
-			debugTypes: debugSet
-			existingMethods: methodSet
-			existingTraitImpls: traitSet
-		}
-	}
-
-	fun NextTemp(var self, prefix: String) -> String {
-		let id = self.tempCounter
-		self.tempCounter += 1
-		"__" + prefix + "_" + id.ToString()
-	}
-
-	fun AddError(var self, file: String, line: I64, msg: String) {
-		self.diags.Push(gen.GenDiagnostic{
-			severity: .Error
-			file: file
-			line: line
-			message: msg
-		})
-	}
-
-	fun HasAttr(self, attrs: List[gen.AttrInfo], name: String) -> Bool {
-		AttrListHas(attrs, name, self.deriveAliases)
-	}
-
-	fun GetAttr(self, attrs: List[gen.AttrInfo], name: String) -> ?gen.AttrInfo {
-		AttrListGet(attrs, name, self.deriveAliases)
-	}
-
-	fun HasEqAttr(self, attrs: List[gen.AttrInfo]) -> Bool {
-		AttrListHasEq(attrs, self.deriveAliases)
-	}
-
-	fun GetEqAttrLine(self, attrs: List[gen.AttrInfo], fallback: I64) -> I64 {
-		if let .Some(a) = self.GetAttr(attrs, "DeriveEq") {
-			if a.line > 0 { return a.line }
-		}
-		if let .Some(a) = self.GetAttr(attrs, "Equals") {
-			if a.line > 0 { return a.line }
-		}
-		if let .Some(a) = self.GetAttr(attrs, "Eq") {
-			if a.line > 0 { return a.line }
-		}
-		fallback
-	}
-
-	fun AttrLine(self, attrs: List[gen.AttrInfo], name: String, fallback: I64) -> I64 {
-		if let .Some(a) = self.GetAttr(attrs, name) {
-			if a.line > 0 { return a.line }
-		}
-		fallback
-	}
-
-	fun ShouldCallCloneOnNamed(self, typeName: String) -> Bool {
-		if self.cloneTypes.Has(typeName) { return true }
-		if !self.knownLocalTypes.Has(typeName) { return true }
-		false
-	}
-
-	fun ShouldCallEqualsOnNamed(self, typeName: String) -> Bool {
-		self.eqTypes.Has(typeName)
-	}
-
-	// --- @Debug Value Formatting ---
-
-	fun EmitDebugValue(var self, sbVar: String, expr: String, spec: ^type_parser.TypeSpec) {
-		match *spec {
-			.PrimInt(tn) => {
-				if tn == "I64" {
-					self.body.Line(sbVar + ".AppendI64(" + expr + ")")
-				} else {
-					self.body.Line(sbVar + ".AppendI64((" + expr + ") as I64)")
-				}
-			}
-			.PrimUint(tn) => {
-				if tn == "U64" {
-					self.body.Line(sbVar + ".AppendU64(" + expr + ")")
-				} else {
-					self.body.Line(sbVar + ".AppendU64((" + expr + ") as U64)")
-				}
-			}
-			.PrimFloat(tn) => {
-				if tn == "F64" {
-					self.body.Line(sbVar + ".AppendF64(" + expr + ")")
-				} else {
-					self.body.Line(sbVar + ".AppendF64((" + expr + ") as F64)")
-				}
-			}
-			.PrimBool => {
-				self.body.Line(sbVar + ".AppendBool(" + expr + ")")
-			}
-			.PrimChar => {
-				self.needsQuoteChar = true
-				self.body.Line(sbVar + ".Append(__derive_quote_char(" + expr + "))")
-			}
-			.PrimString => {
-				self.needsQuoteStr = true
-				self.body.Line(sbVar + ".Append(__derive_quote_str(" + expr + "))")
-			}
-			.PrimUnit => {
-				self.body.Line(sbVar + ".Append(\"()\")")
-			}
-			.Optional(inner) => {
-				let someVar = self.NextTemp("opt")
-				self.body.Line("match " + expr + " {")
-				self.body.Indent()
-				self.body.Line(".Some(" + someVar + ") => {")
-				self.body.Indent()
-				self.body.Line(sbVar + ".Append(\".Some(\")")
-				self.EmitDebugValue(sbVar, someVar, inner)
-				self.body.Line(sbVar + ".Append(\")\")")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line(".None => " + sbVar + ".Append(\".None\")")
-				self.body.Dedent()
-				self.body.Line("}")
-			}
-			.ResultType(okSpec, errSpec) => {
-				let okVar = self.NextTemp("ok")
-				let errVar = self.NextTemp("err")
-				self.body.Line("match " + expr + " {")
-				self.body.Indent()
-				self.body.Line(".Ok(" + okVar + ") => {")
-				self.body.Indent()
-				self.body.Line(sbVar + ".Append(\".Ok(\")")
-				self.EmitDebugValue(sbVar, okVar, okSpec)
-				self.body.Line(sbVar + ".Append(\")\")")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line(".Err(" + errVar + ") => {")
-				self.body.Indent()
-				self.body.Line(sbVar + ".Append(\".Err(\")")
-				self.EmitDebugValue(sbVar, errVar, errSpec)
-				self.body.Line(sbVar + ".Append(\")\")")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Dedent()
-				self.body.Line("}")
-			}
-			.ListType(inner) => {
-				let listVar = self.NextTemp("list")
-				let idxVar = self.NextTemp("idx")
-				self.body.Line("let " + listVar + " = " + expr)
-				self.body.Line(sbVar + ".Append(\"[\")")
-				self.body.Line("var " + idxVar + " = 0")
-				self.body.Line("for " + idxVar + " < " + listVar + ".Len() {")
-				self.body.Indent()
-				self.body.Line("if " + idxVar + " > 0 {")
-				self.body.Indent()
-				self.body.Line(sbVar + ".Append(\", \")")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.EmitDebugValue(sbVar, listVar + "[" + idxVar + "]", inner)
-				self.body.Line(idxVar + " += 1")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line(sbVar + ".Append(\"]\")")
-			}
-			.SliceType(inner) => {
-				self.EmitDebugIndexedSeq(sbVar, expr, inner)
-			}
-			.ArrayType(inner, _) => {
-				self.EmitDebugIndexedSeq(sbVar, expr, inner)
-			}
-			.SetType(_) => {
-				let setVar = self.NextTemp("set")
-				self.body.Line("let " + setVar + " = " + expr)
-				self.body.Line(sbVar + ".Append(\"Set(len=\")")
-				self.body.Line(sbVar + ".AppendI64(" + setVar + ".Len())")
-				self.body.Line(sbVar + ".Append(\")\")")
-			}
-			.MapType(kSpec, vSpec) => {
-				let mapVar = self.NextTemp("map")
-				let keysVar = self.NextTemp("keys")
-				let kiVar = self.NextTemp("ki")
-				let kVar = self.NextTemp("k")
-				let vVar = self.NextTemp("v")
-				self.body.Line("let " + mapVar + " = " + expr)
-				self.body.Line("if " + mapVar + ".Len() == 0 {")
-				self.body.Indent()
-				self.body.Line(sbVar + ".Append(\"[:]\")")
-				self.body.Dedent()
-				self.body.Line("} else {")
-				self.body.Indent()
-				self.body.Line(sbVar + ".Append(\"[\")")
-				if type_parser.IsSortableKeySpec(kSpec) {
-					self.body.Line("var " + keysVar + " = " + mapVar + ".Keys()")
-					self.body.Line(keysVar + ".Sort()")
-				} else {
-					self.body.Line("let " + keysVar + " = " + mapVar + ".Keys()")
-				}
-				self.body.Line("var " + kiVar + " = 0")
-				self.body.Line("for " + kiVar + " < " + keysVar + ".Len() {")
-				self.body.Indent()
-				self.body.Line("if " + kiVar + " > 0 {")
-				self.body.Indent()
-				self.body.Line(sbVar + ".Append(\", \")")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line("let " + kVar + " = " + keysVar + "[" + kiVar + "]")
-				self.EmitDebugValue(sbVar, kVar, kSpec)
-				self.body.Line(sbVar + ".Append(\": \")")
-				self.body.Line("if let .Some(" + vVar + ") = " + mapVar + ".Get(" + kVar + ") {")
-				self.body.Indent()
-				self.EmitDebugValue(sbVar, vVar, vSpec)
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line(kiVar + " += 1")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line(sbVar + ".Append(\"]\")")
-				self.body.Dedent()
-				self.body.Line("}")
-			}
-			.TupleType(elems) => {
-				let tupVar = self.NextTemp("tup")
-				self.body.Line("let " + tupVar + " = " + expr)
-				self.body.Line(sbVar + ".Append(\".(\")")
-				var ti = 0
-				for ti < elems.Len() {
-					if ti > 0 {
-						self.body.Line(sbVar + ".Append(\", \")")
-					}
-					self.EmitDebugValue(sbVar, tupVar + "." + ti.ToString(), elems[ti])
-					ti += 1
-				}
-				self.body.Line(sbVar + ".Append(\")\")")
-			}
-			.Named(_) => {
-				self.body.Line(sbVar + ".Append((" + expr + ").DebugString())")
-			}
-		}
-	}
-
-	fun EmitDebugIndexedSeq(var self, sbVar: String, expr: String, inner: ^type_parser.TypeSpec) {
-		let seqVar = self.NextTemp("seq")
-		let idxVar = self.NextTemp("idx")
-		let elVar = self.NextTemp("el")
-		self.body.Line("let " + seqVar + " = " + expr)
-		self.body.Line(sbVar + ".Append(\"[\")")
-		self.body.Line("var " + idxVar + " = 0")
-		self.body.Line("for " + idxVar + " < " + seqVar + ".Len() {")
-		self.body.Indent()
-		self.body.Line("if " + idxVar + " > 0 {")
-		self.body.Indent()
-		self.body.Line(sbVar + ".Append(\", \")")
-		self.body.Dedent()
-		self.body.Line("}")
-		self.body.Line("if let .Some(" + elVar + ") = " + seqVar + ".Get(" + idxVar + ") {")
-		self.body.Indent()
-		self.EmitDebugValue(sbVar, elVar, inner)
-		self.body.Dedent()
-		self.body.Line("}")
-		self.body.Line(idxVar + " += 1")
-		self.body.Dedent()
-		self.body.Line("}")
-		self.body.Line(sbVar + ".Append(\"]\")")
-	}
-
-	fun EmitStructDebugMethod(var self, st: gen.StructInfo) {
-		self.body.Line("pub fun DebugString(self) -> String {")
-		self.body.Indent()
-		let visibleIndices: List[I64] = []
-		var fi = 0
-		for fi < st.fields.Len() {
-			if !self.HasAttr(st.fields[fi].attrs, "DebugSkip") {
-				visibleIndices.Push(fi)
-			}
-			fi += 1
-		}
-		if visibleIndices.Len() == 0 {
-			self.body.Line(QuoteLinString(st.name + "{}"))
-		} else {
-			self.body.Line("let sb = StringBuilder.New()")
-			self.body.Line("sb.Append(" + QuoteLinString(st.name + "{ ") + ")")
-			var vi = 0
-			for vi < visibleIndices.Len() {
-				let fld = st.fields[visibleIndices[vi]]
-				let prefix = if vi == 0 { fld.name + ": " } else { ", " + fld.name + ": " }
-				if let .Some(maskAttr) = self.GetAttr(fld.attrs, "DebugMask") {
-					let rawMask = match maskAttr.Arg("mask", 0) {
-						.Some(v) => v
-						.None => ""
-					}
-					let maskVal = if rawMask.Len() > 0 { rawMask } else { DEFAULT_DEBUG_MASK }
-					self.body.LineParts(["sb.Append(", QuoteLinString(prefix + QuoteLinString(maskVal)), ")"])
-				} else {
-					self.body.LineParts(["sb.Append(", QuoteLinString(prefix), ")"])
-					let spec = type_parser.EffectiveFieldDispatchSpec(fld)
-					self.EmitDebugValue("sb", "self." + fld.name, spec)
-				}
-				vi += 1
-			}
-			self.body.Line("sb.Append(\" }\")")
-			self.body.Line("sb.Build()")
-		}
-		self.body.Dedent()
-		self.body.Line("}")
-	}
-
-	fun EmitEnumDebugMethod(var self, en: gen.EnumInfo) {
-		self.body.Line("pub fun DebugString(self) -> String {")
-		self.body.Indent()
-		if en.variants.Len() == 0 {
-			self.body.Line(QuoteLinString(en.name))
-		} else {
-			self.body.Line("match self {")
-			self.body.Indent()
-			for vr in en.variants {
-				if vr.payloadTypes.Len() == 0 {
-					self.body.Line("." + vr.name + " => " + QuoteLinString(en.name + "." + vr.name))
-				} else {
-					let patVars: List[String] = []
-					var pi = 0
-					for pi < vr.payloadTypes.Len() {
-						patVars.Push(self.NextTemp("p"))
-						pi += 1
-					}
-					self.body.Line("." + vr.name + "(" + JoinStrings(patVars, ", ") + ") => {")
-					self.body.Indent()
-					self.body.Line("let sb = StringBuilder.New()")
-					self.body.Line("sb.Append(" + QuoteLinString(en.name + "." + vr.name + "(") + ")")
-					var pj = 0
-					for pj < vr.payloadTypes.Len() {
-						if pj > 0 {
-							self.body.Line("sb.Append(\", \")")
-						}
-						self.EmitDebugValue("sb", patVars[pj], type_parser.ParseTypeSpec(vr.payloadTypes[pj]))
-						pj += 1
-					}
-					self.body.Line("sb.Append(\")\")")
-					self.body.Line("sb.Build()")
-					self.body.Dedent()
-					self.body.Line("}")
-				}
-			}
-			self.body.Dedent()
-			self.body.Line("}")
-		}
-		self.body.Dedent()
-		self.body.Line("}")
-	}
-
-	// --- @Clone Value Deep-Copying ---
-
-	fun EmitCloneExpr(var self, expr: String, dispatchSpec: ^type_parser.TypeSpec, linTypeSpec: ^type_parser.TypeSpec) -> String {
-		match *dispatchSpec {
-			.PrimInt(_) => expr
-			.PrimUint(_) => expr
-			.PrimFloat(_) => expr
-			.PrimBool => expr
-			.PrimChar => expr
-			.PrimUnit => expr
-			.PrimString => {
-				self.needsCloneStr = true
-				"__derive_clone_str(" + expr + ")"
-			}
-			.ListType(innerDisp) => {
-				let innerLin = match *linTypeSpec {
-					.ListType(il) => il
-					_ => innerDisp
-				}
-				let outVar = self.NextTemp("cl_list")
-				let elVar = self.NextTemp("cl_el")
-				self.body.Line("let " + outVar + ": List[" + type_parser.TypeSpecToLin(innerLin) + "] = []")
-				self.body.Line("for " + elVar + " in " + expr + " {")
-				self.body.Indent()
-				let clonedEl = self.EmitCloneExpr(elVar, innerDisp, innerLin)
-				self.body.Line(outVar + ".Push(" + clonedEl + ")")
-				self.body.Dedent()
-				self.body.Line("}")
-				outVar
-			}
-			.MapType(kDisp, vDisp) => {
-				let kLin = match *linTypeSpec {
-					.MapType(kl, _) => kl
-					_ => kDisp
-				}
-				let vLin = match *linTypeSpec {
-					.MapType(_, vl) => vl
-					_ => vDisp
-				}
-				let outVar = self.NextTemp("cl_map")
-				let kVar = self.NextTemp("cl_k")
-				let vVar = self.NextTemp("cl_v")
-				self.body.Line("let " + outVar + ": Map[" + type_parser.TypeSpecToLin(kLin) + ", " + type_parser.TypeSpecToLin(vLin) + "] = [:]")
-				self.body.Line("for " + kVar + ", " + vVar + " in " + expr + " {")
-				self.body.Indent()
-				let clonedK = self.EmitCloneExpr(kVar, kDisp, kLin)
-				let clonedV = self.EmitCloneExpr(vVar, vDisp, vLin)
-				self.body.Line(outVar + ".Set(" + clonedK + ", " + clonedV + ")")
-				self.body.Dedent()
-				self.body.Line("}")
-				outVar
-			}
-			.Optional(innerDisp) => {
-				let innerLin = match *linTypeSpec {
-					.Optional(il) => il
-					_ => innerDisp
-				}
-				let outVar = self.NextTemp("cl_opt")
-				let someVar = self.NextTemp("cl_some")
-				let optLinStr = type_parser.TypeSpecToLin(box type_parser.TypeSpec.Optional(innerLin))
-				self.body.Line("let " + outVar + ": " + optLinStr + " = match " + expr + " {")
-				self.body.Indent()
-				self.body.Line(".Some(" + someVar + ") => {")
-				self.body.Indent()
-				let clonedSome = self.EmitCloneExpr(someVar, innerDisp, innerLin)
-				self.body.Line(".Some(" + clonedSome + ")")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line(".None => .None")
-				self.body.Dedent()
-				self.body.Line("}")
-				outVar
-			}
-			.ResultType(okDisp, errDisp) => {
-				let okLin = match *linTypeSpec {
-					.ResultType(ol, _) => ol
-					_ => okDisp
-				}
-				let errLin = match *linTypeSpec {
-					.ResultType(_, el) => el
-					_ => errDisp
-				}
-				let outVar = self.NextTemp("cl_res")
-				let okVar = self.NextTemp("cl_ok")
-				let errVar = self.NextTemp("cl_err")
-				let resLinStr = type_parser.TypeSpecToLin(box type_parser.TypeSpec.ResultType(okLin, errLin))
-				self.body.Line("let " + outVar + ": " + resLinStr + " = match " + expr + " {")
-				self.body.Indent()
-				self.body.Line(".Ok(" + okVar + ") => {")
-				self.body.Indent()
-				let clonedOk = self.EmitCloneExpr(okVar, okDisp, okLin)
-				self.body.Line(".Ok(" + clonedOk + ")")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line(".Err(" + errVar + ") => {")
-				self.body.Indent()
-				let clonedErr = self.EmitCloneExpr(errVar, errDisp, errLin)
-				self.body.Line(".Err(" + clonedErr + ")")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Dedent()
-				self.body.Line("}")
-				outVar
-			}
-			.ArrayType(innerDisp, lenExpr) => {
-				let innerLin = match *linTypeSpec {
-					.ArrayType(il, _) => il
-					_ => innerDisp
-				}
-				let srcVar = self.NextTemp("cl_arr_src")
-				let outVar = self.NextTemp("cl_arr")
-				let idxVar = self.NextTemp("cl_ai")
-				let elVar = self.NextTemp("cl_ael")
-				let arrLinStr = "Array[" + type_parser.TypeSpecToLin(innerLin) + ", " + lenExpr + "]"
-				self.body.Line("let " + srcVar + " = " + expr)
-				self.body.Line("var " + outVar + " = " + arrLinStr + ".Zero()")
-				self.body.Line("var " + idxVar + " = 0")
-				self.body.Line("for " + idxVar + " < " + srcVar + ".Len() {")
-				self.body.Indent()
-				self.body.Line("if let .Some(" + elVar + ") = " + srcVar + ".Get(" + idxVar + ") {")
-				self.body.Indent()
-				let clonedEl = self.EmitCloneExpr(elVar, innerDisp, innerLin)
-				self.body.Line(outVar + ".Set(" + idxVar + ", " + clonedEl + ")")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line(idxVar + " += 1")
-				self.body.Dedent()
-				self.body.Line("}")
-				outVar
-			}
-			.TupleType(elemsDisp) => {
-				let elemsLin = match *linTypeSpec {
-					.TupleType(el) => el
-					_ => elemsDisp
-				}
-				let srcVar = self.NextTemp("cl_tup")
-				self.body.Line("let " + srcVar + " = " + expr)
-				let clonedParts: List[String] = []
-				var ti = 0
-				for ti < elemsDisp.Len() {
-					let elLin = if ti < elemsLin.Len() { elemsLin[ti] } else { elemsDisp[ti] }
-					clonedParts.Push(self.EmitCloneExpr(srcVar + "." + ti.ToString(), elemsDisp[ti], elLin))
-					ti += 1
-				}
-				".(" + JoinStrings(clonedParts, ", ") + ")"
-			}
-			.SliceType(_) => expr
-			.SetType(_) => expr
-			.Named(typeName) => {
-				if self.ShouldCallCloneOnNamed(typeName) {
-					"(" + expr + ").Clone()"
-				} else {
-					expr
-				}
-			}
-		}
-	}
-
-	fun EmitStructCloneMethod(var self, st: gen.StructInfo) {
-		self.body.Line("pub fun Clone(self) -> " + st.name + " {")
-		self.body.Indent()
-		if st.fields.Len() == 0 {
-			self.body.Line(st.name + "{}")
-		} else {
-			let fieldExprs: List[String] = []
-			for fld in st.fields {
-				let dispSpec = type_parser.EffectiveFieldDispatchSpec(fld)
-				let rawType = if fld.typ.Trim().Len() > 0 { fld.typ } else { fld.resolvedType }
-				let linSpec = type_parser.ParseTypeSpec(rawType)
-				fieldExprs.Push(self.EmitCloneExpr("self." + fld.name, dispSpec, linSpec))
-			}
-			self.body.Line(st.name + "{")
-			self.body.Indent()
-			var fi = 0
-			for fi < st.fields.Len() {
-				self.body.Line(st.fields[fi].name + ": " + fieldExprs[fi])
-				fi += 1
-			}
-			self.body.Dedent()
-			self.body.Line("}")
-		}
-		self.body.Dedent()
-		self.body.Line("}")
-	}
-
-	fun EmitEnumCloneMethod(var self, en: gen.EnumInfo) {
-		self.body.Line("pub fun Clone(self) -> " + en.name + " {")
-		self.body.Indent()
-		if en.variants.Len() == 0 {
-			self.body.Line("self")
-		} else {
-			self.body.Line("match self {")
-			self.body.Indent()
-			for vr in en.variants {
-				if vr.payloadTypes.Len() == 0 {
-					self.body.Line("." + vr.name + " => ." + vr.name)
-				} else {
-					let patVars: List[String] = []
-					var pi = 0
-					for pi < vr.payloadTypes.Len() {
-						patVars.Push(self.NextTemp("p"))
-						pi += 1
-					}
-					self.body.Line("." + vr.name + "(" + JoinStrings(patVars, ", ") + ") => {")
-					self.body.Indent()
-					let clonedArgs: List[String] = []
-					var pj = 0
-					for pj < vr.payloadTypes.Len() {
-						let pSpec = type_parser.ParseTypeSpec(vr.payloadTypes[pj])
-						clonedArgs.Push(self.EmitCloneExpr(patVars[pj], pSpec, pSpec))
-						pj += 1
-					}
-					self.body.Line("." + vr.name + "(" + JoinStrings(clonedArgs, ", ") + ")")
-					self.body.Dedent()
-					self.body.Line("}")
-				}
-			}
-			self.body.Dedent()
-			self.body.Line("}")
-		}
-		self.body.Dedent()
-		self.body.Line("}")
-	}
-
-	// --- @DeriveEq / @Equals Deep Structural Equality ---
-
-	fun EmitNotEqualReturn(var self, lhs: String, rhs: String, spec: ^type_parser.TypeSpec) {
-		match *spec {
-			.PrimInt(_) => self.EmitSimpleNeqCheck(lhs, rhs)
-			.PrimUint(_) => self.EmitSimpleNeqCheck(lhs, rhs)
-			.PrimFloat(_) => self.EmitSimpleNeqCheck(lhs, rhs)
-			.PrimBool => self.EmitSimpleNeqCheck(lhs, rhs)
-			.PrimChar => self.EmitSimpleNeqCheck(lhs, rhs)
-			.PrimString => self.EmitSimpleNeqCheck(lhs, rhs)
-			.PrimUnit => {}
-			.Optional(inner) => {
-				let sa = self.NextTemp("eq_sa")
-				let sb = self.NextTemp("eq_sb")
-				self.body.Line("match " + lhs + " {")
-				self.body.Indent()
-				self.body.Line(".Some(" + sa + ") => match " + rhs + " {")
-				self.body.Indent()
-				self.body.Line(".Some(" + sb + ") => {")
-				self.body.Indent()
-				self.EmitNotEqualReturn(sa, sb, inner)
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line(".None => return false")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line(".None => match " + rhs + " {")
-				self.body.Indent()
-				self.body.Line(".Some(_) => return false")
-				self.body.Line(".None => {}")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Dedent()
-				self.body.Line("}")
-			}
-			.ResultType(okSpec, errSpec) => {
-				let oa = self.NextTemp("eq_oa")
-				let ob = self.NextTemp("eq_ob")
-				let ea = self.NextTemp("eq_ea")
-				let eb = self.NextTemp("eq_eb")
-				self.body.Line("match " + lhs + " {")
-				self.body.Indent()
-				self.body.Line(".Ok(" + oa + ") => match " + rhs + " {")
-				self.body.Indent()
-				self.body.Line(".Ok(" + ob + ") => {")
-				self.body.Indent()
-				self.EmitNotEqualReturn(oa, ob, okSpec)
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line(".Err(_) => return false")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line(".Err(" + ea + ") => match " + rhs + " {")
-				self.body.Indent()
-				self.body.Line(".Ok(_) => return false")
-				self.body.Line(".Err(" + eb + ") => {")
-				self.body.Indent()
-				self.EmitNotEqualReturn(ea, eb, errSpec)
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Dedent()
-				self.body.Line("}")
-			}
-			.ListType(inner) => {
-				let la = self.NextTemp("eq_la")
-				let lb = self.NextTemp("eq_lb")
-				let idx = self.NextTemp("eq_li")
-				self.body.Line("let " + la + " = " + lhs)
-				self.body.Line("let " + lb + " = " + rhs)
-				self.body.Line("if " + la + ".Len() != " + lb + ".Len() {")
-				self.body.Indent()
-				self.body.Line("return false")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line("var " + idx + " = 0")
-				self.body.Line("for " + idx + " < " + la + ".Len() {")
-				self.body.Indent()
-				self.EmitNotEqualReturn(la + "[" + idx + "]", lb + "[" + idx + "]", inner)
-				self.body.Line(idx + " += 1")
-				self.body.Dedent()
-				self.body.Line("}")
-			}
-			.SliceType(inner) => {
-				self.EmitIndexedSeqNotEqualReturn(lhs, rhs, inner)
-			}
-			.ArrayType(inner, _) => {
-				self.EmitIndexedSeqNotEqualReturn(lhs, rhs, inner)
-			}
-			.MapType(_, vSpec) => {
-				let ma = self.NextTemp("eq_ma")
-				let mb = self.NextTemp("eq_mb")
-				let mk = self.NextTemp("eq_mk")
-				let mva = self.NextTemp("eq_mva")
-				let mvb = self.NextTemp("eq_mvb")
-				self.body.Line("let " + ma + " = " + lhs)
-				self.body.Line("let " + mb + " = " + rhs)
-				self.body.Line("if " + ma + ".Len() != " + mb + ".Len() {")
-				self.body.Indent()
-				self.body.Line("return false")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line("for " + mk + ", " + mva + " in " + ma + " {")
-				self.body.Indent()
-				self.body.Line("if !" + mb + ".Has(" + mk + ") {")
-				self.body.Indent()
-				self.body.Line("return false")
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Line("if let .Some(" + mvb + ") = " + mb + ".Get(" + mk + ") {")
-				self.body.Indent()
-				self.EmitNotEqualReturn(mva, mvb, vSpec)
-				self.body.Dedent()
-				self.body.Line("}")
-				self.body.Dedent()
-				self.body.Line("}")
-			}
-			.TupleType(elems) => {
-				let ta = self.NextTemp("eq_ta")
-				let tb = self.NextTemp("eq_tb")
-				self.body.Line("let " + ta + " = " + lhs)
-				self.body.Line("let " + tb + " = " + rhs)
-				var ti = 0
-				for ti < elems.Len() {
-					let suffix = "." + ti.ToString()
-					self.EmitNotEqualReturn(ta + suffix, tb + suffix, elems[ti])
-					ti += 1
-				}
-			}
-			.SetType(_) => {
-				self.EmitSimpleNeqCheck(lhs, rhs)
-			}
-			.Named(typeName) => {
-				if self.ShouldCallEqualsOnNamed(typeName) {
-					self.body.Line("if !(" + lhs + ").Equals(" + rhs + ") {")
-					self.body.Indent()
-					self.body.Line("return false")
-					self.body.Dedent()
-					self.body.Line("}")
-				} else {
-					self.EmitSimpleNeqCheck(lhs, rhs)
-				}
-			}
-		}
-	}
-
-	fun EmitSimpleNeqCheck(var self, lhs: String, rhs: String) {
-		self.body.Line("if " + lhs + " != " + rhs + " {")
-		self.body.Indent()
-		self.body.Line("return false")
-		self.body.Dedent()
-		self.body.Line("}")
-	}
-
-	fun EmitIndexedSeqNotEqualReturn(var self, lhs: String, rhs: String, inner: ^type_parser.TypeSpec) {
-		let sa = self.NextTemp("eq_sa")
-		let sb = self.NextTemp("eq_sb")
-		let idx = self.NextTemp("eq_si")
-		let ela = self.NextTemp("eq_ela")
-		let elb = self.NextTemp("eq_elb")
-		self.body.Line("let " + sa + " = " + lhs)
-		self.body.Line("let " + sb + " = " + rhs)
-		self.body.Line("if " + sa + ".Len() != " + sb + ".Len() {")
-		self.body.Indent()
-		self.body.Line("return false")
-		self.body.Dedent()
-		self.body.Line("}")
-		self.body.Line("var " + idx + " = 0")
-		self.body.Line("for " + idx + " < " + sa + ".Len() {")
-		self.body.Indent()
-		self.body.Line("if let .Some(" + ela + ") = " + sa + ".Get(" + idx + ") {")
-		self.body.Indent()
-		self.body.Line("if let .Some(" + elb + ") = " + sb + ".Get(" + idx + ") {")
-		self.body.Indent()
-		self.EmitNotEqualReturn(ela, elb, inner)
-		self.body.Dedent()
-		self.body.Line("}")
-		self.body.Dedent()
-		self.body.Line("}")
-		self.body.Line(idx + " += 1")
-		self.body.Dedent()
-		self.body.Line("}")
-	}
-
-	fun EmitStructEqualsMethod(var self, st: gen.StructInfo) {
-		self.body.Line("pub fun Equals(self, other: " + st.name + ") -> Bool {")
-		self.body.Indent()
-		if st.fields.Len() == 0 {
-			self.body.Line("_ = other")
-			self.body.Line("true")
-		} else {
-			for fld in st.fields {
-				let spec = type_parser.EffectiveFieldDispatchSpec(fld)
-				self.EmitNotEqualReturn("self." + fld.name, "other." + fld.name, spec)
-			}
-			self.body.Line("true")
-		}
-		self.body.Dedent()
-		self.body.Line("}")
-	}
-
-	fun EmitEnumEqualsMethod(var self, en: gen.EnumInfo) {
-		self.body.Line("pub fun Equals(self, other: " + en.name + ") -> Bool {")
-		self.body.Indent()
-		if en.variants.Len() == 0 {
-			self.body.Line("_ = other")
-			self.body.Line("true")
-		} else {
-			let hasOtherVariants = en.variants.Len() > 1
-			self.body.Line("match self {")
-			self.body.Indent()
-			for vr in en.variants {
-				if vr.payloadTypes.Len() == 0 {
-					self.body.Line("." + vr.name + " => match other {")
-					self.body.Indent()
-					self.body.Line("." + vr.name + " => true")
-					if hasOtherVariants {
-						self.body.Line("_ => false")
-					}
-					self.body.Dedent()
-					self.body.Line("}")
-				} else {
-					let aVars: List[String] = []
-					let bVars: List[String] = []
-					var pi = 0
-					for pi < vr.payloadTypes.Len() {
-						aVars.Push(self.NextTemp("ea"))
-						bVars.Push(self.NextTemp("eb"))
-						pi += 1
-					}
-					self.body.Line("." + vr.name + "(" + JoinStrings(aVars, ", ") + ") => match other {")
-					self.body.Indent()
-					self.body.Line("." + vr.name + "(" + JoinStrings(bVars, ", ") + ") => {")
-					self.body.Indent()
-					var pj = 0
-					for pj < vr.payloadTypes.Len() {
-						self.EmitNotEqualReturn(aVars[pj], bVars[pj], type_parser.ParseTypeSpec(vr.payloadTypes[pj]))
-						pj += 1
-					}
-					self.body.Line("true")
-					self.body.Dedent()
-					self.body.Line("}")
-					if hasOtherVariants {
-						self.body.Line("_ => false")
-					}
-					self.body.Dedent()
-					self.body.Line("}")
-				}
-			}
-			self.body.Dedent()
-			self.body.Line("}")
-		}
-		self.body.Dedent()
-		self.body.Line("}")
-	}
-
-	fun EmitEqTraitImpl(var self, typeName: String) {
-		if self.existingTraitImpls.Has("Eq:" + typeName) { return }
-		self.body.Blank()
-		self.body.Line("def " + typeName + ": Eq {")
-		self.body.Indent()
-		self.body.Line("pub fun Eq(self, other: " + typeName + ") -> Bool {")
-		self.body.Indent()
-		self.body.Line("self.Equals(other)")
-		self.body.Dedent()
-		self.body.Line("}")
-		self.body.Dedent()
-		self.body.Line("}")
-	}
-
-	// --- @Builder Struct & Methods ---
-
-	fun EmitStructBuilder(var self, st: gen.StructInfo) {
-		let builderName = st.name + "Builder"
-		self.body.Blank()
-		if st.fields.Len() == 0 {
-			self.body.Line("pub struct " + builderName + " {}")
-		} else {
-			self.body.Line("pub struct " + builderName + " {")
-			self.body.Indent()
-			for fld in st.fields {
-				let linT = type_parser.EffectiveFieldLinType(fld)
-				self.body.Line("__" + fld.name + ": Option[" + linT + "] = .None")
-			}
-			self.body.Dedent()
-			self.body.Line("}")
-		}
-
-		self.body.Blank()
-		self.body.Line("def " + builderName + " {")
-		self.body.Indent()
-
-		// New() -> <Type>Builder
-		self.body.Line("pub fun New() -> " + builderName + " {")
-		self.body.Indent()
-		self.body.Line(builderName + "{}")
-		self.body.Dedent()
-		self.body.Line("}")
-
-		// Set<PascalField> & With<PascalField>
-		for fld in st.fields {
-			let pascal = ToPascalCase(fld.name)
-			let linT = type_parser.EffectiveFieldLinType(fld)
-			let slot = "__" + fld.name
-
-			self.body.Blank()
-			self.body.Line("pub fun Set" + pascal + "(var self, val: " + linT + ") {")
-			self.body.Indent()
-			self.body.Line("self." + slot + " = .Some(val)")
-			self.body.Dedent()
-			self.body.Line("}")
-
-			self.body.Blank()
-			self.body.Line("pub fun With" + pascal + "(self, val: " + linT + ") -> " + builderName + " {")
-			self.body.Indent()
-			self.body.Line("var next = self")
-			self.body.Line("next." + slot + " = .Some(val)")
-			self.body.Line("next")
-			self.body.Dedent()
-			self.body.Line("}")
-		}
-
-		// Build(self) -> <Type> ! String
-		self.body.Blank()
-		self.body.Line("pub fun Build(self) -> " + st.name + " ! String {")
-		self.body.Indent()
-		if st.fields.Len() == 0 {
-			self.body.Line(".Ok(" + st.name + "{})")
-		} else {
-			let valVars: List[String] = []
-			for fld in st.fields {
-				let linT = type_parser.EffectiveFieldLinType(fld)
-				let dispSpec = type_parser.EffectiveFieldDispatchSpec(fld)
-				let slot = "__" + fld.name
-				let valVar = self.NextTemp("bld_" + fld.name)
-				valVars.Push(valVar)
-
-				self.body.Line("let " + valVar + ": " + linT + " = match self." + slot + " {")
-				self.body.Indent()
-				self.body.Line(".Some(__v) => __v")
-				if let .Some(defAttr) = self.GetAttr(fld.attrs, "BuilderDefault") {
-					let defExpr = match defAttr.Arg("expr", 0) {
-						.Some(v) => v.Trim()
-						.None => ""
-					}
-					self.body.Line(".None => " + defExpr)
-				} else if type_parser.IsOptionalSpec(dispSpec) {
-					self.body.Line(".None => .None")
-				} else {
-					let errMsg = QuoteLinString(builderName + ".Build: missing required field '" + fld.name + "'")
-					self.body.Line(".None => return .Err(" + errMsg + ")")
-				}
-				self.body.Dedent()
-				self.body.Line("}")
-			}
-
-			self.body.Line(".Ok(" + st.name + "{")
-			self.body.Indent()
-			var fi = 0
-			for fi < st.fields.Len() {
-				self.body.Line(st.fields[fi].name + ": " + valVars[fi])
-				fi += 1
-			}
-			self.body.Dedent()
-			self.body.Line("})")
-		}
-		self.body.Dedent()
-		self.body.Line("}")
-
-		self.body.Dedent()
-		self.body.Line("}")
-	}
-
-	// --- Top-Level Validation & Dispatch ---
-
-	fun UnknownArgName(self, a: gen.AttrInfo, allowedName: String) -> String {
-		for arg in a.args {
-			if arg.name != "" && arg.name != allowedName { return arg.name }
-		}
-		""
-	}
-
-	fun ValidateAttrArgs(var self, a: gen.AttrInfo, file: String, fallbackLine: I64, targetLabel: String) -> Bool {
-		let ln = if a.line > 0 { a.line } else { fallbackLine }
-		var bad = false
-		if a.name == "DebugMask" {
-			let unknownArg = self.UnknownArgName(a, "mask")
-			if unknownArg.Len() > 0 {
-				self.AddError(file, ln, "unknown argument '" + unknownArg + "' on @DebugMask for " + targetLabel)
-				bad = true
-			}
-		} else if a.name == "BuilderDefault" {
-			let unknownArg = self.UnknownArgName(a, "expr")
-			if unknownArg.Len() > 0 {
-				self.AddError(file, ln, "unknown argument '" + unknownArg + "' on @BuilderDefault for " + targetLabel)
-				bad = true
-			}
-		} else if IsKnownDeriveAttr(a.name) && a.args.Len() > 0 {
-			self.AddError(file, ln, "@" + a.name + " on " + targetLabel + " does not accept arguments")
+fun ValidateAttrArgs(var eng: engine.DeriveEngine, a: gen.AttrInfo, file: String, fallbackLine: I64, targetLabel: String) -> Bool {
+	let ln = if a.line > 0 { a.line } else { fallbackLine }
+	var bad = false
+	if a.name == "DebugMask" {
+		let unknownArg = UnknownArgName(a, "mask")
+		if unknownArg.Len() > 0 {
+			eng.AddError(file, ln, "unknown argument '" + unknownArg + "' on @DebugMask for " + targetLabel)
 			bad = true
 		}
-		bad
+	} else if a.name == "BuilderDefault" {
+		let unknownArg = UnknownArgName(a, "expr")
+		if unknownArg.Len() > 0 {
+			eng.AddError(file, ln, "unknown argument '" + unknownArg + "' on @BuilderDefault for " + targetLabel)
+			bad = true
+		}
+	} else if engine.IsKnownDeriveAttr(a.name) && a.args.Len() > 0 {
+		eng.AddError(file, ln, "@" + a.name + " on " + targetLabel + " does not accept arguments")
+		bad = true
 	}
+	bad
+}
 
-	fun ValidateUnknownOrMisplacedAttrs(var self, attrs: List[gen.AttrInfo], file: String, fallbackLine: I64, targetKind: String, targetLabel: String) -> Bool {
-		var hasErr = false
-		for a in attrs {
-			let ln = if a.line > 0 { a.line } else { fallbackLine }
-			let isScopedToDerive = a.modAlias != "" && self.deriveAliases.Has(a.modAlias)
-			if isScopedToDerive && !IsKnownDeriveAttr(a.name) {
-				self.AddError(file, ln, "unknown derive attribute '@" + a.modAlias + "." + a.name + "' on " + targetLabel)
-				hasErr = true
-				continue
-			}
-			if a.modAlias != "" && !self.deriveAliases.Has(a.modAlias) { continue }
-			if !IsKnownDeriveAttr(a.name) { continue }
-
-			if targetKind == "struct" && IsFieldDeriveAttr(a.name) {
-				self.AddError(file, ln, "@" + a.name + " can only be applied to struct fields, not " + targetLabel)
-				hasErr = true
-			} else if targetKind == "enum" && IsFieldDeriveAttr(a.name) {
-				self.AddError(file, ln, "@" + a.name + " can only be applied to struct fields, not " + targetLabel)
-				hasErr = true
-			} else if targetKind == "field" && IsTypeDeriveAttr(a.name) {
-				self.AddError(file, ln, "@" + a.name + " cannot be applied to " + targetLabel)
-				hasErr = true
-			} else if targetKind == "func" {
-				self.AddError(file, ln, "@" + a.name + " cannot be applied to " + targetLabel)
-				hasErr = true
-			} else if self.ValidateAttrArgs(a, file, fallbackLine, targetLabel) {
-				hasErr = true
-			}
+fun ValidateUnknownOrMisplacedAttrs(var eng: engine.DeriveEngine, attrs: List[gen.AttrInfo], file: String, fallbackLine: I64, targetKind: String, targetLabel: String) -> Bool {
+	var hasErr = false
+	for a in attrs {
+		let ln = if a.line > 0 { a.line } else { fallbackLine }
+		let isScopedToDerive = a.modAlias != "" && eng.deriveAliases.Has(a.modAlias)
+		if isScopedToDerive && !engine.IsKnownDeriveAttr(a.name) {
+			eng.AddError(file, ln, "unknown derive attribute '@" + a.modAlias + "." + a.name + "' on " + targetLabel)
+			hasErr = true
+			continue
 		}
-		hasErr
-	}
+		if a.modAlias != "" && !eng.deriveAliases.Has(a.modAlias) { continue }
+		if !engine.IsKnownDeriveAttr(a.name) { continue }
 
-	fun ValidateAndEmitStruct(var self, st: gen.StructInfo) {
-		var hasErr = self.ValidateUnknownOrMisplacedAttrs(st.attrs, st.file, st.line, "struct", "struct '" + st.name + "'")
-		for fld in st.fields {
-			let fldLine = if fld.line > 0 { fld.line } else { st.line }
-			if self.ValidateUnknownOrMisplacedAttrs(fld.attrs, st.file, fldLine, "field", "field '" + st.name + "." + fld.name + "'") {
-				hasErr = true
-			}
-		}
-
-		let wantDebug = self.HasAttr(st.attrs, "Debug")
-		let wantClone = self.HasAttr(st.attrs, "Clone")
-		let wantBuilder = self.HasAttr(st.attrs, "Builder")
-		let wantEq = self.HasEqAttr(st.attrs)
-		if !wantDebug && !wantClone && !wantBuilder && !wantEq { return }
-
-		if st.typeParams.Len() > 0 {
-			let errLine = if wantBuilder {
-				self.AttrLine(st.attrs, "Builder", st.line)
-			} else if wantDebug {
-				self.AttrLine(st.attrs, "Debug", st.line)
-			} else if wantClone {
-				self.AttrLine(st.attrs, "Clone", st.line)
-			} else {
-				self.GetEqAttrLine(st.attrs, st.line)
-			}
-			self.AddError(st.file, errLine, "derive attributes do not support generic struct '" + st.name + "' with type parameters")
-			return
-		}
-
-		if wantDebug {
-			for fld in st.fields {
-				if self.HasAttr(fld.attrs, "DebugSkip") && self.HasAttr(fld.attrs, "DebugMask") {
-					let ln = self.AttrLine(fld.attrs, "DebugMask", if fld.line > 0 { fld.line } else { st.line })
-					self.AddError(st.file, ln, "@DebugSkip and @DebugMask cannot both be applied to field '" + st.name + "." + fld.name + "'")
-					hasErr = true
-				}
-			}
-		}
-
-		if wantBuilder {
-			let seenPascal: Set[String] = []
-			for fld in st.fields {
-				let pascal = ToPascalCase(fld.name)
-				let fldLine = if fld.line > 0 { fld.line } else { st.line }
-				if seenPascal.Has(pascal) {
-					self.AddError(st.file, fldLine, "@Builder field '" + st.name + "." + fld.name + "' collides on generated method suffix '" + pascal + "'")
-					hasErr = true
-				}
-				seenPascal.Add(pascal)
-
-				if let .Some(defAttr) = self.GetAttr(fld.attrs, "BuilderDefault") {
-					let hasDefExpr = match defAttr.Arg("expr", 0) {
-						.Some(v) => v.Trim().Len() > 0
-						.None => false
-					}
-					if !hasDefExpr && self.UnknownArgName(defAttr, "expr").Len() == 0 {
-						let aln = if defAttr.line > 0 { defAttr.line } else { fldLine }
-						self.AddError(st.file, aln, "@BuilderDefault on field '" + st.name + "." + fld.name + "' requires a non-empty Lin expression")
-						hasErr = true
-					}
-				}
-			}
-		}
-
-		if hasErr { return }
-
-		let emitBuilderHelper = wantBuilder && !self.existingMethods.Has(st.name + ".Builder")
-		if wantDebug || wantClone || wantEq || emitBuilderHelper {
-			if self.body.Len() > 0 {
-				self.body.Blank()
-			}
-			self.body.LineParts(["def ", st.name, " {"])
-			self.body.Indent()
-			var methodCount = 0
-
-			if wantDebug {
-				self.EmitStructDebugMethod(st)
-				methodCount += 1
-			}
-			if wantClone {
-				if methodCount > 0 {
-					self.body.Blank()
-				}
-				self.EmitStructCloneMethod(st)
-				methodCount += 1
-			}
-			if wantEq {
-				if methodCount > 0 {
-					self.body.Blank()
-				}
-				self.EmitStructEqualsMethod(st)
-				methodCount += 1
-			}
-			if emitBuilderHelper {
-				if methodCount > 0 {
-					self.body.Blank()
-				}
-				let builderName = st.name + "Builder"
-				self.body.LineParts(["pub fun Builder() -> ", builderName, " {"])
-				self.body.Indent()
-				self.body.LineParts([builderName, ".New()"])
-				self.body.Dedent()
-				self.body.Line("}")
-			}
-
-			self.body.Dedent()
-			self.body.Line("}")
-		}
-
-		if wantEq {
-			self.EmitEqTraitImpl(st.name)
-		}
-		if wantBuilder {
-			self.EmitStructBuilder(st)
-		}
-	}
-
-	fun ValidateAndEmitEnum(var self, en: gen.EnumInfo) {
-		var hasErr = self.ValidateUnknownOrMisplacedAttrs(en.attrs, en.file, en.line, "enum", "enum '" + en.name + "'")
-		if self.HasAttr(en.attrs, "Builder") {
-			let ln = self.AttrLine(en.attrs, "Builder", en.line)
-			self.AddError(en.file, ln, "@Builder can only be applied to structs, not enum '" + en.name + "'")
+		if targetKind == "struct" && engine.IsFieldDeriveAttr(a.name) {
+			eng.AddError(file, ln, "@" + a.name + " can only be applied to struct fields, not " + targetLabel)
+			hasErr = true
+		} else if targetKind == "enum" && engine.IsFieldDeriveAttr(a.name) {
+			eng.AddError(file, ln, "@" + a.name + " can only be applied to struct fields, not " + targetLabel)
+			hasErr = true
+		} else if targetKind == "field" && engine.IsTypeDeriveAttr(a.name) {
+			eng.AddError(file, ln, "@" + a.name + " cannot be applied to " + targetLabel)
+			hasErr = true
+		} else if targetKind == "func" {
+			eng.AddError(file, ln, "@" + a.name + " cannot be applied to " + targetLabel)
+			hasErr = true
+		} else if ValidateAttrArgs(var eng, a, file, fallbackLine, targetLabel) {
 			hasErr = true
 		}
+	}
+	hasErr
+}
 
-		let wantDebug = self.HasAttr(en.attrs, "Debug")
-		let wantClone = self.HasAttr(en.attrs, "Clone")
-		let wantEq = self.HasEqAttr(en.attrs)
-		if !wantDebug && !wantClone && !wantEq { return }
-		if hasErr { return }
+fun ValidateAndEmitStruct(var eng: engine.DeriveEngine, st: gen.StructInfo) {
+	var hasErr = ValidateUnknownOrMisplacedAttrs(var eng, st.attrs, st.file, st.line, "struct", "struct '" + st.name + "'")
+	for fld in st.fields {
+		let fldLine = if fld.line > 0 { fld.line } else { st.line }
+		if ValidateUnknownOrMisplacedAttrs(var eng, fld.attrs, st.file, fldLine, "field", "field '" + st.name + "." + fld.name + "'") {
+			hasErr = true
+		}
+	}
 
-		if en.typeParams.Len() > 0 {
-			let errLine = if wantDebug {
-				self.AttrLine(en.attrs, "Debug", en.line)
-			} else if wantClone {
-				self.AttrLine(en.attrs, "Clone", en.line)
-			} else {
-				self.GetEqAttrLine(en.attrs, en.line)
+	let wantDebug = eng.HasAttr(st.attrs, "Debug")
+	let wantClone = eng.HasAttr(st.attrs, "Clone")
+	let wantBuilder = eng.HasAttr(st.attrs, "Builder")
+	let wantEq = eng.HasEqAttr(st.attrs)
+	if !wantDebug && !wantClone && !wantBuilder && !wantEq { return }
+
+	if st.typeParams.Len() > 0 {
+		let errLine = if wantBuilder {
+			eng.AttrLine(st.attrs, "Builder", st.line)
+		} else if wantDebug {
+			eng.AttrLine(st.attrs, "Debug", st.line)
+		} else if wantClone {
+			eng.AttrLine(st.attrs, "Clone", st.line)
+		} else {
+			eng.GetEqAttrLine(st.attrs, st.line)
+		}
+		eng.AddError(st.file, errLine, "derive attributes do not support generic struct '" + st.name + "' with type parameters")
+		return
+	}
+
+	if wantDebug {
+		for fld in st.fields {
+			if eng.HasAttr(fld.attrs, "DebugSkip") && eng.HasAttr(fld.attrs, "DebugMask") {
+				let ln = eng.AttrLine(fld.attrs, "DebugMask", if fld.line > 0 { fld.line } else { st.line })
+				eng.AddError(st.file, ln, "@DebugSkip and @DebugMask cannot both be applied to field '" + st.name + "." + fld.name + "'")
+				hasErr = true
 			}
-			self.AddError(en.file, errLine, "derive attributes do not support generic enum '" + en.name + "' with type parameters")
-			return
 		}
+	}
 
-		if self.body.Len() > 0 {
-			self.body.Blank()
+	if wantBuilder {
+		let seenPascal: Set[String] = []
+		for fld in st.fields {
+			let pascal = ToPascalCase(fld.name)
+			let fldLine = if fld.line > 0 { fld.line } else { st.line }
+			if seenPascal.Has(pascal) {
+				eng.AddError(st.file, fldLine, "@Builder field '" + st.name + "." + fld.name + "' collides on generated method suffix '" + pascal + "'")
+				hasErr = true
+			}
+			seenPascal.Add(pascal)
+
+			if let .Some(defAttr) = eng.GetAttr(fld.attrs, "BuilderDefault") {
+				let hasDefExpr = match defAttr.Arg("expr", 0) {
+					.Some(v) => v.Trim().Len() > 0
+					.None => false
+				}
+				if !hasDefExpr && UnknownArgName(defAttr, "expr").Len() == 0 {
+					let aln = if defAttr.line > 0 { defAttr.line } else { fldLine }
+					eng.AddError(st.file, aln, "@BuilderDefault on field '" + st.name + "." + fld.name + "' requires a non-empty Lin expression")
+					hasErr = true
+				}
+			}
 		}
-		self.body.LineParts(["def ", en.name, " {"])
-		self.body.Indent()
+	}
+
+	if hasErr { return }
+
+	let emitBuilderHelper = wantBuilder && !eng.existingMethods.Has(st.name + ".Builder")
+	if wantDebug || wantClone || wantEq || emitBuilderHelper {
+		if eng.body.Len() > 0 {
+			eng.body.Blank()
+		}
+		eng.body.LineParts(["def ", st.name, " {"])
+		eng.body.Indent()
 		var methodCount = 0
 
 		if wantDebug {
-			self.EmitEnumDebugMethod(en)
+			emit_debug.EmitStructDebugMethod(var eng, st)
 			methodCount += 1
 		}
 		if wantClone {
 			if methodCount > 0 {
-				self.body.Blank()
+				eng.body.Blank()
 			}
-			self.EmitEnumCloneMethod(en)
+			emit_clone.EmitStructCloneMethod(var eng, st)
 			methodCount += 1
 		}
 		if wantEq {
 			if methodCount > 0 {
-				self.body.Blank()
+				eng.body.Blank()
 			}
-			self.EmitEnumEqualsMethod(en)
+			emit_eq.EmitStructEqualsMethod(var eng, st)
+			methodCount += 1
+		}
+		if emitBuilderHelper {
+			if methodCount > 0 {
+				eng.body.Blank()
+			}
+			let builderName = st.name + "Builder"
+			eng.body.LineParts(["pub fun Builder() -> ", builderName, " {"])
+			eng.body.Indent()
+			eng.body.LineParts([builderName, ".New()"])
+			eng.body.Dedent()
+			eng.body.Line("}")
 		}
 
-		self.body.Dedent()
-		self.body.Line("}")
-
-		if wantEq {
-			self.EmitEqTraitImpl(en.name)
-		}
+		eng.body.Dedent()
+		eng.body.Line("}")
 	}
 
-	fun ValidateFunctions(var self, funcs: List[gen.FuncInfo]) {
-		for fn in funcs {
-			if fn.modAlias != "" { continue }
-			let targetLabel = if fn.owner != "" { "method '" + fn.owner + "." + fn.name + "'" } else { "function '" + fn.name + "'" }
-			_ = self.ValidateUnknownOrMisplacedAttrs(fn.attrs, fn.file, fn.line, "func", targetLabel)
-		}
+	if wantEq {
+		emit_eq.EmitEqTraitImpl(var eng, st.name)
 	}
-
-	fun FinalizeCode(self) -> String {
-		let bodyCode = self.body.Build()
-		if bodyCode.Len() == 0 { return "" }
-		var out = gen_kit.CodeWriter.WithCapacity(bodyCode.Len() + 512)
-		out.Line("// Code generated by lin-community/derive. DO NOT EDIT.")
-		if self.needsCloneStr {
-			out.Blank()
-			EmitRuntimeCloneStrHelper(var out)
-		}
-		if self.needsQuoteStr {
-			out.Blank()
-			EmitRuntimeQuoteStrHelper(var out)
-		}
-		if self.needsQuoteChar {
-			out.Blank()
-			EmitRuntimeQuoteCharHelper(var out)
-		}
-		out.Blank()
-		out.Raw(bodyCode)
-		out.Build()
+	if wantBuilder {
+		emit_builder.EmitStructBuilder(var eng, st)
 	}
 }
 
-fun IsTypeDeriveAttr(name: String) -> Bool {
-	match name {
-		"Debug" | "Clone" | "Builder" | "DeriveEq" | "Equals" | "Eq" => true
-		_ => false
+fun ValidateAndEmitEnum(var eng: engine.DeriveEngine, en: gen.EnumInfo) {
+	var hasErr = ValidateUnknownOrMisplacedAttrs(var eng, en.attrs, en.file, en.line, "enum", "enum '" + en.name + "'")
+	if eng.HasAttr(en.attrs, "Builder") {
+		let ln = eng.AttrLine(en.attrs, "Builder", en.line)
+		eng.AddError(en.file, ln, "@Builder can only be applied to structs, not enum '" + en.name + "'")
+		hasErr = true
 	}
-}
 
-fun IsFieldDeriveAttr(name: String) -> Bool {
-	match name {
-		"DebugSkip" | "DebugMask" | "BuilderDefault" => true
-		_ => false
-	}
-}
+	let wantDebug = eng.HasAttr(en.attrs, "Debug")
+	let wantClone = eng.HasAttr(en.attrs, "Clone")
+	let wantEq = eng.HasEqAttr(en.attrs)
+	if !wantDebug && !wantClone && !wantEq { return }
+	if hasErr { return }
 
-fun IsKnownDeriveAttr(name: String) -> Bool {
-	IsTypeDeriveAttr(name) || IsFieldDeriveAttr(name)
-}
-
-fun AttrListHas(attrs: List[gen.AttrInfo], name: String, aliases: Set[String]) -> Bool {
-	for a in attrs {
-		if a.name == name && (a.modAlias == "" || aliases.Has(a.modAlias)) {
-			return true
+	if en.typeParams.Len() > 0 {
+		let errLine = if wantDebug {
+			eng.AttrLine(en.attrs, "Debug", en.line)
+		} else if wantClone {
+			eng.AttrLine(en.attrs, "Clone", en.line)
+		} else {
+			eng.GetEqAttrLine(en.attrs, en.line)
 		}
+		eng.AddError(en.file, errLine, "derive attributes do not support generic enum '" + en.name + "' with type parameters")
+		return
 	}
-	false
-}
 
-fun AttrListGet(attrs: List[gen.AttrInfo], name: String, aliases: Set[String]) -> ?gen.AttrInfo {
-	for a in attrs {
-		if a.name == name && (a.modAlias == "" || aliases.Has(a.modAlias)) {
-			return .Some(a)
+	if eng.body.Len() > 0 {
+		eng.body.Blank()
+	}
+	eng.body.LineParts(["def ", en.name, " {"])
+	eng.body.Indent()
+	var methodCount = 0
+
+	if wantDebug {
+		emit_debug.EmitEnumDebugMethod(var eng, en)
+		methodCount += 1
+	}
+	if wantClone {
+		if methodCount > 0 {
+			eng.body.Blank()
 		}
+		emit_clone.EmitEnumCloneMethod(var eng, en)
+		methodCount += 1
 	}
-	.None
-}
-
-fun AttrListHasEq(attrs: List[gen.AttrInfo], aliases: Set[String]) -> Bool {
-	AttrListHas(attrs, "DeriveEq", aliases) || AttrListHas(attrs, "Equals", aliases) || AttrListHas(attrs, "Eq", aliases)
-}
-
-fun JoinStrings(parts: List[String], sep: String) -> String {
-	let sb = StringBuilder.WithCapacity(parts.Len() * 8 + 8)
-	var i = 0
-	for i < parts.Len() {
-		if i > 0 {
-			sb.Append(sep)
+	if wantEq {
+		if methodCount > 0 {
+			eng.body.Blank()
 		}
-		sb.Append(parts[i])
-		i += 1
+		emit_eq.EmitEnumEqualsMethod(var eng, en)
 	}
-	sb.Build()
+
+	eng.body.Dedent()
+	eng.body.Line("}")
+
+	if wantEq {
+		emit_eq.EmitEqTraitImpl(var eng, en.name)
+	}
 }
 
-fun EmitRuntimeCloneStrHelper(var w: CodeWriter) {
-	w.Line("fun __derive_clone_str(s: String) -> String {")
-	w.Indent()
-	w.Line("if s.Len() == 0 { return \"\" }")
-	w.Line("String.FromBytes(s.Bytes())")
-	w.Dedent()
-	w.Line("}")
-}
-
-fun EmitRuntimeQuoteStrHelper(var w: CodeWriter) {
-	w.Line("fun __derive_quote_str(s: String) -> String {")
-	w.Indent()
-	w.Line("let sb = StringBuilder.New()")
-	w.Line("sb.AppendByte(b'\"')")
-	w.Line("var i = 0")
-	w.Line("for i < s.Len() {")
-	w.Indent()
-	w.Line("let b = s.ByteAt(i)")
-	w.Line("if b == b'\"' {")
-	w.Indent()
-	w.Line("sb.Append(\"\\\\\\\"\")")
-	w.Dedent()
-	w.Line("} else if b == b'\\\\' {")
-	w.Indent()
-	w.Line("sb.Append(\"\\\\\\\\\")")
-	w.Dedent()
-	w.Line("} else if b == b'\\n' {")
-	w.Indent()
-	w.Line("sb.Append(\"\\\\n\")")
-	w.Dedent()
-	w.Line("} else if b == b'\\r' {")
-	w.Indent()
-	w.Line("sb.Append(\"\\\\r\")")
-	w.Dedent()
-	w.Line("} else if b == b'\\t' {")
-	w.Indent()
-	w.Line("sb.Append(\"\\\\t\")")
-	w.Dedent()
-	w.Line("} else if b < 0x20 {")
-	w.Indent()
-	w.Line("let hex = \"0123456789abcdef\"")
-	w.Line("let v = b as I64")
-	w.Line("sb.Append(\"\\\\u00\")")
-	w.Line("sb.AppendByte(hex.ByteAt((v >> 4) & 15))")
-	w.Line("sb.AppendByte(hex.ByteAt(v & 15))")
-	w.Dedent()
-	w.Line("} else {")
-	w.Indent()
-	w.Line("sb.AppendByte(b)")
-	w.Dedent()
-	w.Line("}")
-	w.Line("i += 1")
-	w.Dedent()
-	w.Line("}")
-	w.Line("sb.AppendByte(b'\"')")
-	w.Line("sb.Build()")
-	w.Dedent()
-	w.Line("}")
-}
-
-fun EmitRuntimeQuoteCharHelper(var w: CodeWriter) {
-	w.Line("fun __derive_quote_char(c: Char) -> String {")
-	w.Indent()
-	w.Line("let code = c as U32")
-	w.Line("if code == 39 { return \"'\\\\''\" }")
-	w.Line("if code == 92 { return \"'\\\\\\\\'\" }")
-	w.Line("if code == 10 { return \"'\\\\n'\" }")
-	w.Line("if code == 13 { return \"'\\\\r'\" }")
-	w.Line("if code == 9 { return \"'\\\\t'\" }")
-	w.Line("let sb = StringBuilder.New()")
-	w.Line("sb.AppendByte(b'\\'')")
-	w.Line("sb.AppendChar(c)")
-	w.Line("sb.AppendByte(b'\\'')")
-	w.Line("sb.Build()")
-	w.Dedent()
-	w.Line("}")
+fun ValidateFunctions(var eng: engine.DeriveEngine, funcs: List[gen.FuncInfo]) {
+	for fn in funcs {
+		if fn.modAlias != "" { continue }
+		let targetLabel = if fn.owner != "" { "method '" + fn.owner + "." + fn.name + "'" } else { "function '" + fn.name + "'" }
+		_ = ValidateUnknownOrMisplacedAttrs(var eng, fn.attrs, fn.file, fn.line, "func", targetLabel)
+	}
 }
 
 // --- Public Entry Points ---
@@ -1517,15 +318,15 @@ fun EmitRuntimeQuoteCharHelper(var w: CodeWriter) {
 /// Pure, deterministic code generator operating directly on an in-memory `std.gen.Snapshot`.
 /// Returns `.(generatedLinSource, diagnostics)`.
 pub fun GenerateFromSnapshot(snap: gen.Snapshot) -> struct(String, Diagnostics) {
-	var eng = DeriveEngine.New(snap)
-	eng.ValidateFunctions(snap.functions)
+	var eng = engine.DeriveEngine.New(snap)
+	ValidateFunctions(var eng, snap.functions)
 	for st in snap.structs {
 		if st.modAlias != "" { continue }
-		eng.ValidateAndEmitStruct(st)
+		ValidateAndEmitStruct(var eng, st)
 	}
 	for en in snap.enums {
 		if en.modAlias != "" { continue }
-		eng.ValidateAndEmitEnum(en)
+		ValidateAndEmitEnum(var eng, en)
 	}
 	.(eng.FinalizeCode(), eng.diags)
 }

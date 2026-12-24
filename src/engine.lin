@@ -1,0 +1,332 @@
+//! Core codegen engine state, attribute helpers, and runtime helper emitters for `derive`.
+
+import std.gen
+import std.strings
+import gen_kit
+
+/// Converts a `camelCase` or `snake_case` field identifier into `PascalCase` (e.g. `user_id` -> `UserId`, `tlsCert` -> `TlsCert`).
+pub fun FieldToPascalCase(name: String) -> String {
+	gen_kit.ToPascalCaseWith(name, gen_kit.PascalOptions{
+		separators: "_"
+		lowercaseAcronyms: false
+		digitPrefix: ""
+		keywordSuffix: ""
+		fallback: ""
+	})
+}
+
+pub struct DeriveEngine {
+	pub body: gen_kit.CodeWriter
+	pub diags: List[gen.GenDiagnostic]
+	pub tempCounter: I64
+	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-052
+	// Generated modules must not import std.strings (already loaded by root/deps): 0.20 sem-gen import reloading
+	// assigns a colliding alias (`strings__m1`) and breaks extension method resolution with SEM051.
+	pub needsCloneStr: Bool
+	pub needsQuoteStr: Bool
+	pub needsQuoteChar: Bool
+	pub deriveAliases: Set[String]
+	pub knownLocalTypes: Set[String]
+	pub cloneTypes: Set[String]
+	pub eqTypes: Set[String]
+	pub debugTypes: Set[String]
+	pub existingMethods: Set[String]
+	pub existingTraitImpls: Set[String]
+}
+
+def DeriveEngine {
+	pub fun New(snap: gen.Snapshot) -> DeriveEngine {
+		let aliases: Set[String] = []
+		aliases.Add("derive")
+		for m in snap.modules {
+			for imp in m.imports {
+				if imp.path == "derive" || imp.path.EndsWith("/derive") {
+					if imp.alias != "" {
+						aliases.Add(imp.alias)
+					}
+				}
+			}
+		}
+
+		let knownLocal: Set[String] = []
+		let cloneSet: Set[String] = []
+		let eqSet: Set[String] = []
+		let debugSet: Set[String] = []
+		let methodSet: Set[String] = []
+		let traitSet: Set[String] = []
+
+		for fn in snap.functions {
+			if fn.modAlias == "" && fn.owner != "" {
+				methodSet.Add(fn.owner + "." + fn.name)
+				if fn.traitName != "" {
+					traitSet.Add(fn.traitName + ":" + fn.owner)
+				}
+				if fn.name == "Clone" {
+					cloneSet.Add(fn.owner)
+				}
+				if fn.name == "Equals" {
+					eqSet.Add(fn.owner)
+				}
+				if fn.name == "DebugString" {
+					debugSet.Add(fn.owner)
+				}
+			}
+		}
+
+		for st in snap.structs {
+			if st.modAlias == "" {
+				knownLocal.Add(st.name)
+				if AttrListHas(st.attrs, "Clone", aliases) {
+					cloneSet.Add(st.name)
+				}
+				if AttrListHasEq(st.attrs, aliases) {
+					eqSet.Add(st.name)
+				}
+				if AttrListHas(st.attrs, "Debug", aliases) {
+					debugSet.Add(st.name)
+				}
+			}
+		}
+
+		for en in snap.enums {
+			if en.modAlias == "" {
+				knownLocal.Add(en.name)
+				if AttrListHas(en.attrs, "Clone", aliases) {
+					cloneSet.Add(en.name)
+				}
+				if AttrListHasEq(en.attrs, aliases) {
+					eqSet.Add(en.name)
+				}
+				if AttrListHas(en.attrs, "Debug", aliases) {
+					debugSet.Add(en.name)
+				}
+			}
+		}
+
+		DeriveEngine{
+			body: gen_kit.CodeWriter.New()
+			diags: []
+			tempCounter: 0
+			needsCloneStr: false
+			needsQuoteStr: false
+			needsQuoteChar: false
+			deriveAliases: aliases
+			knownLocalTypes: knownLocal
+			cloneTypes: cloneSet
+			eqTypes: eqSet
+			debugTypes: debugSet
+			existingMethods: methodSet
+			existingTraitImpls: traitSet
+		}
+	}
+
+	pub fun NextTemp(var self, prefix: String) -> String {
+		let id = self.tempCounter
+		self.tempCounter += 1
+		"__" + prefix + "_" + id.ToString()
+	}
+
+	pub fun AddError(var self, file: String, line: I64, msg: String) {
+		self.diags.Push(gen.GenDiagnostic{
+			severity: .Error
+			file: file
+			line: line
+			message: msg
+		})
+	}
+
+	pub fun HasAttr(self, attrs: List[gen.AttrInfo], name: String) -> Bool {
+		AttrListHas(attrs, name, self.deriveAliases)
+	}
+
+	pub fun GetAttr(self, attrs: List[gen.AttrInfo], name: String) -> ?gen.AttrInfo {
+		AttrListGet(attrs, name, self.deriveAliases)
+	}
+
+	pub fun HasEqAttr(self, attrs: List[gen.AttrInfo]) -> Bool {
+		AttrListHasEq(attrs, self.deriveAliases)
+	}
+
+	pub fun GetEqAttrLine(self, attrs: List[gen.AttrInfo], fallback: I64) -> I64 {
+		if let .Some(a) = self.GetAttr(attrs, "DeriveEq") {
+			if a.line > 0 { return a.line }
+		}
+		if let .Some(a) = self.GetAttr(attrs, "Equals") {
+			if a.line > 0 { return a.line }
+		}
+		if let .Some(a) = self.GetAttr(attrs, "Eq") {
+			if a.line > 0 { return a.line }
+		}
+		fallback
+	}
+
+	pub fun AttrLine(self, attrs: List[gen.AttrInfo], name: String, fallback: I64) -> I64 {
+		if let .Some(a) = self.GetAttr(attrs, name) {
+			if a.line > 0 { return a.line }
+		}
+		fallback
+	}
+
+	pub fun ShouldCallCloneOnNamed(self, typeName: String) -> Bool {
+		if self.cloneTypes.Has(typeName) { return true }
+		if !self.knownLocalTypes.Has(typeName) { return true }
+		false
+	}
+
+	pub fun ShouldCallEqualsOnNamed(self, typeName: String) -> Bool {
+		self.eqTypes.Has(typeName)
+	}
+
+	pub fun FinalizeCode(self) -> String {
+		let bodyCode = self.body.Build()
+		if bodyCode.Len() == 0 { return "" }
+		var out = gen_kit.CodeWriter.WithCapacity(bodyCode.Len() + 512)
+		out.Line("// Code generated by lin-community/derive. DO NOT EDIT.")
+		if self.needsCloneStr {
+			out.Blank()
+			EmitRuntimeCloneStrHelper(var out)
+		}
+		if self.needsQuoteStr {
+			out.Blank()
+			EmitRuntimeQuoteStrHelper(var out)
+		}
+		if self.needsQuoteChar {
+			out.Blank()
+			EmitRuntimeQuoteCharHelper(var out)
+		}
+		out.Blank()
+		out.Raw(bodyCode)
+		out.Build()
+	}
+}
+
+pub fun IsTypeDeriveAttr(name: String) -> Bool {
+	match name {
+		"Debug" | "Clone" | "Builder" | "DeriveEq" | "Equals" | "Eq" => true
+		_ => false
+	}
+}
+
+pub fun IsFieldDeriveAttr(name: String) -> Bool {
+	match name {
+		"DebugSkip" | "DebugMask" | "BuilderDefault" => true
+		_ => false
+	}
+}
+
+pub fun IsKnownDeriveAttr(name: String) -> Bool {
+	IsTypeDeriveAttr(name) || IsFieldDeriveAttr(name)
+}
+
+pub fun AttrListHas(attrs: List[gen.AttrInfo], name: String, aliases: Set[String]) -> Bool {
+	for a in attrs {
+		if a.name == name && (a.modAlias == "" || aliases.Has(a.modAlias)) {
+			return true
+		}
+	}
+	false
+}
+
+pub fun AttrListGet(attrs: List[gen.AttrInfo], name: String, aliases: Set[String]) -> ?gen.AttrInfo {
+	for a in attrs {
+		if a.name == name && (a.modAlias == "" || aliases.Has(a.modAlias)) {
+			return .Some(a)
+		}
+	}
+	.None
+}
+
+pub fun AttrListHasEq(attrs: List[gen.AttrInfo], aliases: Set[String]) -> Bool {
+	AttrListHas(attrs, "DeriveEq", aliases) || AttrListHas(attrs, "Equals", aliases) || AttrListHas(attrs, "Eq", aliases)
+}
+
+pub fun JoinStrings(parts: List[String], sep: String) -> String {
+	let sb = StringBuilder.WithCapacity(parts.Len() * 8 + 8)
+	var i = 0
+	for i < parts.Len() {
+		if i > 0 {
+			sb.Append(sep)
+		}
+		sb.Append(parts[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+fun EmitRuntimeCloneStrHelper(var w: gen_kit.CodeWriter) {
+	w.Line("fun __derive_clone_str(s: String) -> String {")
+	w.Indent()
+	w.Line("if s.Len() == 0 { return \"\" }")
+	w.Line("String.FromBytes(s.Bytes())")
+	w.Dedent()
+	w.Line("}")
+}
+
+fun EmitRuntimeQuoteStrHelper(var w: gen_kit.CodeWriter) {
+	w.Line("fun __derive_quote_str(s: String) -> String {")
+	w.Indent()
+	w.Line("let sb = StringBuilder.New()")
+	w.Line("sb.AppendByte(b'\"')")
+	w.Line("var i = 0")
+	w.Line("for i < s.Len() {")
+	w.Indent()
+	w.Line("let b = s.ByteAt(i)")
+	w.Line("if b == b'\"' {")
+	w.Indent()
+	w.Line("sb.Append(\"\\\\\\\"\")")
+	w.Dedent()
+	w.Line("} else if b == b'\\\\' {")
+	w.Indent()
+	w.Line("sb.Append(\"\\\\\\\\\")")
+	w.Dedent()
+	w.Line("} else if b == b'\\n' {")
+	w.Indent()
+	w.Line("sb.Append(\"\\\\n\")")
+	w.Dedent()
+	w.Line("} else if b == b'\\r' {")
+	w.Indent()
+	w.Line("sb.Append(\"\\\\r\")")
+	w.Dedent()
+	w.Line("} else if b == b'\\t' {")
+	w.Indent()
+	w.Line("sb.Append(\"\\\\t\")")
+	w.Dedent()
+	w.Line("} else if b < 0x20 {")
+	w.Indent()
+	w.Line("let hex = \"0123456789abcdef\"")
+	w.Line("let v = b as I64")
+	w.Line("sb.Append(\"\\\\u00\")")
+	w.Line("sb.AppendByte(hex.ByteAt((v >> 4) & 15))")
+	w.Line("sb.AppendByte(hex.ByteAt(v & 15))")
+	w.Dedent()
+	w.Line("} else {")
+	w.Indent()
+	w.Line("sb.AppendByte(b)")
+	w.Dedent()
+	w.Line("}")
+	w.Line("i += 1")
+	w.Dedent()
+	w.Line("}")
+	w.Line("sb.AppendByte(b'\"')")
+	w.Line("sb.Build()")
+	w.Dedent()
+	w.Line("}")
+}
+
+fun EmitRuntimeQuoteCharHelper(var w: gen_kit.CodeWriter) {
+	w.Line("fun __derive_quote_char(c: Char) -> String {")
+	w.Indent()
+	w.Line("let code = c as U32")
+	w.Line("if code == 39 { return \"'\\\\''\" }")
+	w.Line("if code == 92 { return \"'\\\\\\\\'\" }")
+	w.Line("if code == 10 { return \"'\\\\n'\" }")
+	w.Line("if code == 13 { return \"'\\\\r'\" }")
+	w.Line("if code == 9 { return \"'\\\\t'\" }")
+	w.Line("let sb = StringBuilder.New()")
+	w.Line("sb.AppendByte(b'\\'')")
+	w.Line("sb.AppendChar(c)")
+	w.Line("sb.AppendByte(b'\\'')")
+	w.Line("sb.Build()")
+	w.Dedent()
+	w.Line("}")
+}
